@@ -81,6 +81,13 @@ class SourceDefinition(BaseModel):
     adapter: Literal["public_page", "search"]
     url: str | None = None
     query: str | None = None
+    search_queries: list[str] = Field(default_factory=list, max_length=12)
+    # Search result pages may be listings. Bound follow-up event-page reads
+    # separately from the search-result page budget.
+    search_detail_pages: int = Field(default=0, ge=0, le=6)
+    # Explicit cross-platform registration corroboration is opt-in and limited
+    # to the canonical public Luma host for Meetup results.
+    registration_detail_domains: list[str] = Field(default_factory=list, max_length=1)
     enabled: bool = True
     priority: bool = False
     cadence_hours: int = Field(default=3, ge=1, le=24)
@@ -96,6 +103,8 @@ class SourceDefinition(BaseModel):
     detail_link_prefixes: list[str] = Field(default_factory=list, max_length=8)
     detail_link_selectors: list[str] = Field(default_factory=list, max_length=8)
     max_detail_pages: int = Field(default=0, ge=0, le=10)
+    rotate_details: bool = False
+    discover_calendars: bool = False
     # Registration links are display-only, but still get a boundary separate
     # from the page-fetch redirect boundary. An empty list defaults at runtime
     # to the source's own allowed domains.
@@ -128,7 +137,15 @@ class SourceDefinition(BaseModel):
     def normalize_query(cls, value: str | None) -> str | None:
         return value.strip() if value is not None else None
 
-    @field_validator("allowed_domains", "allowed_registration_domains")
+    @field_validator("search_queries")
+    @classmethod
+    def normalize_search_queries(cls, values: list[str]) -> list[str]:
+        normalized = [value.strip() for value in values]
+        if any(not value or len(value) > 500 for value in normalized):
+            raise ValueError("search queries must be non-empty and at most 500 characters")
+        return _unique_values(normalized, "search queries")
+
+    @field_validator("allowed_domains", "allowed_registration_domains", "registration_detail_domains")
     @classmethod
     def validate_domains(cls, values: list[str]) -> list[str]:
         return _unique_values([_validated_domain(value) for value in values], "domains")
@@ -162,6 +179,8 @@ class SourceDefinition(BaseModel):
                 raise ValueError("public_page sources require url")
             if self.query:
                 raise ValueError("public_page sources must not define query")
+            if self.search_queries:
+                raise ValueError("public_page sources must not define search queries")
         else:
             if not self.query:
                 raise ValueError("search sources require query")
@@ -169,6 +188,21 @@ class SourceDefinition(BaseModel):
                 raise ValueError("search sources must not define url")
             if not self.allowed_domains:
                 raise ValueError("search sources require allowed_domains")
+        if self.search_queries and self.query in self.search_queries:
+            raise ValueError("search query variants must be unique")
+        if self.search_detail_pages and self.adapter != "search":
+            raise ValueError("search detail hydration requires a search source")
+        if self.registration_detail_domains and (
+            self.adapter != "search"
+            or self.platform != "meetup"
+            or set(self.registration_detail_domains) != {"luma.com"}
+            or not self.search_detail_pages
+        ):
+            raise ValueError("registration detail hydration requires a Meetup search with canonical Luma")
+        if self.rotate_details and (self.adapter != "public_page" or not self.max_detail_pages):
+            raise ValueError("detail rotation requires a public page with detail hydration")
+        if self.discover_calendars and self.platform != "luma":
+            raise ValueError("calendar discovery requires the luma platform")
         if self.max_pages > 1 and not self.pagination_param:
             raise ValueError("max_pages above one requires pagination_param")
         configured_detail_rules = bool(self.detail_link_prefixes or self.detail_link_selectors)

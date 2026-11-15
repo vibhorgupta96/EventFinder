@@ -57,6 +57,9 @@ async def test_empty_ddgs_results_use_fallback_and_hydrate(monkeypatch):
     from eventfinder import sources
 
     class EmptySearch:
+        def __init__(self, **_kwargs):
+            pass
+
         def text(self, *_args, **_kwargs):
             return []
 
@@ -151,7 +154,7 @@ async def test_all_fallback_provider_errors_are_aggregated(monkeypatch):
             await _search_source(client)._fallback_results("query", RuntimeError("ddgs down"))
 
     message = str(caught.value)
-    assert "ddgs: ddgs down" in message
+    assert "ddgs: error" in message
     assert "serper:" in message
     assert "brave:" in message
     assert "tavily:" in message
@@ -224,6 +227,9 @@ async def test_successful_empty_ddgs_result_counts_when_fallback_fails(monkeypat
     from eventfinder import sources
 
     class EmptySearch:
+        def __init__(self, **_kwargs):
+            pass
+
         def text(self, *_args, **_kwargs):
             return []
 
@@ -247,6 +253,9 @@ async def test_empty_search_without_configured_fallback_is_successful_empty(monk
     from eventfinder import sources
 
     class EmptySearch:
+        def __init__(self, **_kwargs):
+            pass
+
         def text(self, *_args, **_kwargs):
             return []
 
@@ -259,7 +268,7 @@ async def test_empty_search_without_configured_fallback_is_successful_empty(monk
         )
     ) as client:
         result = await _search_source(client).fetch()
-        with pytest.raises(SourceFetchError, match="ddgs: ddgs down"):
+        with pytest.raises(SourceFetchError, match="ddgs: error"):
             await _search_source(client)._fallback_results("query", RuntimeError("ddgs down"))
 
     assert result.candidates == []
@@ -292,6 +301,9 @@ async def test_nonempty_ddgs_results_short_circuit_fallback_and_keep_domain_boun
     from eventfinder import sources
 
     class NonemptySearch:
+        def __init__(self, **_kwargs):
+            pass
+
         def text(self, *_args, **_kwargs):
             return [
                 {"href": "https://events.example.test/platform-fixture"},

@@ -90,6 +90,32 @@ class SourceRun(SQLModel, table=True):
     rejected_count: int = 0
     error: str | None = None
     status_code: int | None = None
+    coverage: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+
+
+class SourceDiscoveryState(SQLModel, table=True):
+    """Small durable per-source cursor for rotating bounded discovery reads."""
+
+    __tablename__ = "source_discovery_state"
+
+    source_name: str = Field(primary_key=True)
+    cursor: int = Field(default=0, ge=0)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class DiscoveredCalendar(SQLModel, table=True):
+    """Verified public Luma calendars found through an event's public page."""
+
+    __tablename__ = "discovered_calendars"
+
+    url: str = Field(sa_column=Column(String, primary_key=True))
+    source_name: str = Field(index=True, unique=True)
+    discovered_from: str
+    parent_source: str = Field(index=True)
+    discovered_at: datetime = Field(default_factory=utcnow, index=True)
+    last_seen_at: datetime = Field(default_factory=utcnow, index=True)
+    last_attempt_at: datetime | None = Field(default=None, index=True)
+    enabled: bool = True
 
 
 class DigestRun(SQLModel, table=True):

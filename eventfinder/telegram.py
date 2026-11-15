@@ -268,6 +268,33 @@ class DigestService:
         return [(change, event) for change, event in pairs if change.id not in suppressed_ids]
 
     @staticmethod
+    def _suppress_reverted_registration_states(
+        session: Session, pairs: list[tuple[EventChange, Event]]
+    ) -> list[tuple[EventChange, Event]]:
+        """Drop pending registration flips when the event returned to its start state."""
+
+        by_event: dict[int, list[tuple[EventChange, Event]]] = {}
+        for change, event in pairs:
+            if change.change_type == "registration_state":
+                by_event.setdefault(event.id, []).append((change, event))
+        suppressed_ids: set[int] = set()
+        suppressed: list[EventChange] = []
+        for state_pairs in by_event.values():
+            oldest = min(
+                state_pairs,
+                key=lambda pair: (_as_utc(pair[0].observed_at), pair[0].id or 0),
+            )[0]
+            if oldest.old_value != state_pairs[0][1].registration_state:
+                continue
+            for change, _ in state_pairs:
+                suppressed.append(change)
+                if change.id is not None:
+                    suppressed_ids.add(change.id)
+        if suppressed:
+            mark_changes_digested(session, suppressed)
+        return [(change, event) for change, event in pairs if change.id not in suppressed_ids]
+
+    @staticmethod
     def _suppress_reverted_schedules(
         session: Session, pairs: list[tuple[EventChange, Event]]
     ) -> list[tuple[EventChange, Event]]:
@@ -523,6 +550,7 @@ class DigestService:
             pairs = [(change, event) for change, event in pending_changes(session, now) if change.id not in excluded]
             pairs = self._suppress_equivalent_registration_urls(session, pairs)
             pairs = self._suppress_reverted_formats(session, pairs)
+            pairs = self._suppress_reverted_registration_states(session, pairs)
             pairs = self._suppress_reverted_schedules(session, pairs)
             carried_events = len({change.event_id for change in carried_changes})
             grouped = self._group(pairs, max(0, self.limit - carried_events))

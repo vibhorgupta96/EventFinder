@@ -745,6 +745,9 @@ async def test_search_results_are_hydrated_before_becoming_candidates(monkeypatc
     fixture = Path("tests/fixtures/platform_event.html").read_text(encoding="utf-8")
 
     class Search:
+        def __init__(self, **_kwargs):
+            pass
+
         def text(self, *_args, **_kwargs):
             return [{"href": "https://events.example.test/platform-fixture", "body": "untrusted snippet"}]
 
@@ -1491,6 +1494,9 @@ async def test_search_fetch_hydrates_serper_fallback_results_end_to_end(monkeypa
     fixture = Path("tests/fixtures/platform_event.html").read_text(encoding="utf-8")
 
     class _RaisingSearch:
+        def __init__(self, **_kwargs):
+            pass
+
         def text(self, *_args, **_kwargs):
             raise RuntimeError("ddgs unavailable")
 

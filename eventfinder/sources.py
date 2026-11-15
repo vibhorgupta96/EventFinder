@@ -17,6 +17,7 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 from dateutil import parser as date_parser
 from ddgs import DDGS
+from ddgs.exceptions import DDGSException
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from eventfinder.config import SourceDefinition, get_settings
@@ -28,13 +29,20 @@ from eventfinder.domain import (
     FetchResult,
     RegistrationState,
     SourceEvidence,
+    candidate_admission_status,
     free_admission_statement,
     has_explicit_paid_price,
     mentions_payment_terms,
     normalize_price,
 )
 from eventfinder.robots import RobotsRules
-from eventfinder.urls import UnsafeURL, URLSafety, event_identity_url, validate_url_syntax
+from eventfinder.urls import (
+    UnsafeURL,
+    URLSafety,
+    event_identity_url,
+    same_event_destination,
+    validate_url_syntax,
+)
 
 USER_AGENT = "EventFinder/0.1 (+local read-only technical event discovery)"
 # robots.txt groups match this RFC 9309 product token, not the full user agent.
@@ -64,9 +72,10 @@ PLATFORM_CARD_SELECTORS = {
 
 
 class SourceFetchError(RuntimeError):
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(self, message: str, status_code: int | None = None, *, coverage: dict[str, Any] | None = None):
         super().__init__(message)
         self.status_code = status_code
+        self.coverage = coverage or {}
 
 
 class RequestLimiter:
@@ -143,12 +152,17 @@ class EventSource(ABC):
         robots_policy: RobotsPolicy | None = None,
         safety: URLSafety | None = None,
         limiter: RequestLimiter | None = None,
+        *,
+        discovery_cursor: int = 0,
     ):
         self.definition = definition
         self.client = client
         self.safety = safety or URLSafety()
         self.robots_policy = robots_policy or RobotsPolicy(client, self.safety)
         self.limiter = limiter or RequestLimiter()
+        self.discovery_cursor = max(0, discovery_cursor)
+        # The service persists this separately per source and search query.
+        self.hydration_cursor = 0
         self.allowed_domains = {domain.casefold() for domain in definition.allowed_domains}
         if definition.url and (hostname := urlsplit(definition.url).hostname):
             self.allowed_domains.add(hostname.casefold())
@@ -215,11 +229,14 @@ class RobotsPolicy:
         safety: URLSafety | None = None,
         ttl: timedelta = ROBOTS_TTL,
         negative_ttl: timedelta = NEGATIVE_ROBOTS_TTL,
+        *,
+        exact_hosts: bool = False,
     ):
         self.client = client
         self.safety = safety or URLSafety()
         self.ttl = ttl
         self.negative_ttl = negative_ttl
+        self.exact_hosts = exact_hosts
         # (rules or None on failure, cache expiry, discovered crawl-delay seconds)
         self._cache: dict[str, tuple[RobotsRules | None, datetime, float]] = {}
 
@@ -231,8 +248,12 @@ class RobotsPolicy:
         rate_limit_seconds: float = 0,
     ) -> bool:
         safe_url = await self.safety.validate(url)
-        if allowed_domains is not None and not _allowed_destination(safe_url, allowed_domains):
-            return False
+        if allowed_domains is not None:
+            hostname = (urlsplit(safe_url).hostname or "").casefold()
+            if self.exact_hosts and hostname not in allowed_domains:
+                return False
+            if not _allowed_destination(safe_url, allowed_domains):
+                return False
         parsed = urlsplit(safe_url)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         cached = self._cache.get(origin)
@@ -272,6 +293,7 @@ class RobotsPolicy:
                 self.safety,
                 allowed_domains=allowed_domains,
                 max_bytes=MAX_ROBOTS_BYTES,
+                exact_hosts=self.exact_hosts,
             )
         except httpx.HTTPStatusError as error:
             if error.response.status_code != 404:
@@ -334,10 +356,17 @@ async def _request_redirect_checked(
     limiter: RequestLimiter | None = None,
     rate_limit_seconds: float = 0,
     max_bytes: int = MAX_RESPONSE_BYTES,
+    *,
+    exact_hosts: bool = False,
 ) -> _CappedResponse:
     current = url
     for _ in range(MAX_REDIRECTS + 1):
         current = await safety.validate(current)
+        if exact_hosts and allowed_domains is not None and (
+            (urlsplit(current).hostname or "").casefold() not in allowed_domains
+            or urlsplit(current).scheme != "https"
+        ):
+            raise SourceFetchError("destination is outside this source's exact HTTPS hosts")
         if allowed_domains is not None and not _allowed_destination(current, allowed_domains):
             raise SourceFetchError("destination is outside this source's allowed domains")
         if robots_policy and not await robots_policy.allows(
@@ -450,7 +479,51 @@ def _configured_detail_urls(
         if destination not in seen:
             detail_urls.append(destination)
             seen.add(destination)
-    return detail_urls[: definition.max_detail_pages]
+    # Rotation needs the entire explicit link set before selecting a bounded
+    # window. Static sources retain their previous per-listing limit.
+    return detail_urls if definition.rotate_details else detail_urls[: definition.max_detail_pages]
+
+
+def _luma_calendar_hints(
+    html: str, page_url: str, candidates: list[EventCandidate]
+) -> list[dict[str, str]]:
+    """Read Luma's public event/calendar join; no other page links are hints.
+
+    The page provides matching event.calendar_api_id and calendar.api_id, a
+    public non-personal calendar slug, and the event slug. The service must
+    still verify that the public calendar links back to this exact event.
+    """
+    try:
+        if (urlsplit(page_url).hostname or "").casefold() != "luma.com":
+            return []
+        script = BeautifulSoup(html, "html.parser").find("script", id="__NEXT_DATA__")
+        if script is None:
+            return []
+        initial = json.loads(script.get_text())["props"]["pageProps"]["initialData"]
+        if not isinstance(initial, dict) or initial.get("kind") != "event":
+            return []
+        data = initial["data"]
+        event, calendar = data["event"], data["calendar"]
+        if not isinstance(event, dict) or not isinstance(calendar, dict):
+            return []
+        event_slug, calendar_slug = event.get("url"), calendar.get("slug")
+        if not (isinstance(event_slug, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", event_slug)):
+            return []
+        if not (isinstance(calendar_slug, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", calendar_slug)):
+            return []
+        if (calendar.get("access_level") != "public" or calendar.get("is_personal") is not False
+                or not calendar.get("api_id") or calendar.get("api_id") != event.get("calendar_api_id")):
+            return []
+        event_url = f"https://luma.com/{event_slug}"
+        if event_identity_url(page_url) != event_identity_url(event_url):
+            return []
+        if not any(event_identity_url(c.canonical_url) == event_identity_url(event_url) for c in candidates):
+            return []
+        calendar_url = f"https://luma.com/{calendar_slug}"
+        return [{"url": calendar_url, "event_url": event_url, "source_url": page_url,
+                 "parser": "luma:embedded_calendar"}]
+    except (KeyError, TypeError, ValueError, UnsafeURL):
+        return []
 
 
 class PublicPageEventSource(EventSource):
@@ -460,6 +533,7 @@ class PublicPageEventSource(EventSource):
         evidence: list[SourceEvidence] = []
         detail_urls: list[str] = []
         seen_detail_urls: set[str] = set()
+        calendar_hints: list[dict[str, str]] = []
         for listing_url in _listing_urls(self.definition):
             response = await _request_redirect_checked(
                 self.client,
@@ -484,10 +558,20 @@ class PublicPageEventSource(EventSource):
             if self.definition.max_detail_pages:
                 # Listing metadata describes the group/calendar, not an event.
                 parsed = [c for c in parsed if c.evidence.facts.get("parser") != "opengraph"]
-            candidates.extend(await self.validated_candidates(parsed))
+            validated = await self.validated_candidates(parsed)
+            candidates.extend(validated)
+            if self.definition.discover_calendars:
+                calendar_hints.extend(_luma_calendar_hints(response.text, str(response.url), validated))
             for detail_url in _configured_detail_urls(
                 response.text, str(response.url), self.definition
             ):
+                if self.definition.rotate_details:
+                    try:
+                        detail_url = validate_url_syntax(detail_url)
+                    except UnsafeURL:
+                        continue
+                    if not _allowed_destination(detail_url, self.allowed_domains):
+                        continue
                 if detail_url not in seen_detail_urls:
                     detail_urls.append(detail_url)
                     seen_detail_urls.add(detail_url)
@@ -503,7 +587,17 @@ class PublicPageEventSource(EventSource):
                     },
                 )
             )
-        for detail_url in detail_urls[: self.definition.max_detail_pages]:
+        if self.definition.rotate_details and detail_urls:
+            detail_urls.sort()
+            offset = self.discovery_cursor % len(detail_urls)
+            count = min(self.definition.max_detail_pages, len(detail_urls))
+            selected_urls = (detail_urls + detail_urls)[offset:offset + count]
+            next_cursor = (offset + count) % len(detail_urls)
+        else:
+            selected_urls = detail_urls[: self.definition.max_detail_pages]
+            next_cursor = 0
+        detail_failed = 0
+        for detail_url in selected_urls:
             try:
                 response = await _request_redirect_checked(
                     self.client,
@@ -515,6 +609,7 @@ class PublicPageEventSource(EventSource):
                     self.definition.rate_limit_seconds,
                 )
             except (httpx.HTTPError, SourceFetchError, UnsafeURL) as error:
+                detail_failed += 1
                 evidence.append(
                     SourceEvidence(
                         source_name=self.definition.name,
@@ -529,6 +624,7 @@ class PublicPageEventSource(EventSource):
                 )
                 continue
             if _is_interstitial(response.text):
+                detail_failed += 1
                 evidence.append(
                     SourceEvidence(
                         source_name=self.definition.name,
@@ -551,7 +647,10 @@ class PublicPageEventSource(EventSource):
                 self.definition.source_timezone,
                 self.definition.date_dayfirst,
             )
-            candidates.extend(await self.validated_candidates(parsed))
+            validated = await self.validated_candidates(parsed)
+            candidates.extend(validated)
+            if self.definition.discover_calendars:
+                calendar_hints.extend(_luma_calendar_hints(response.text, str(response.url), validated))
             evidence.append(
                 SourceEvidence(
                     source_name=self.definition.name,
@@ -564,7 +663,297 @@ class PublicPageEventSource(EventSource):
                     },
                 )
             )
-        return FetchResult(candidates=_dedupe_candidates(candidates), source_evidence=evidence)
+        coverage = {
+            "next_cursor": next_cursor,
+            "detail_links_found": len(detail_urls),
+            "detail_attempted": len(selected_urls),
+            "detail_failed": detail_failed,
+            "detail_remaining": max(0, len(detail_urls) - len(selected_urls)),
+        }
+        return FetchResult(candidates=_dedupe_candidates(candidates), source_evidence=evidence,
+                           coverage=coverage, calendar_hints=calendar_hints)
+
+
+def _search_error_status(error: Exception) -> tuple[str, int | None]:
+    """Return bounded diagnostics without copying provider bodies or credentials."""
+    # ddgs 9.x uses this exact sentinel both when engines return no results
+    # and when its backends return non-200 responses or finish too late to be
+    # collected. It is an uncertain failure, not a completed empty query.
+    if type(error) is DDGSException and error.args == ("No results found.",):
+        return "empty_or_unavailable", None
+    if isinstance(error, httpx.TimeoutException) or "timeout" in type(error).__name__.casefold():
+        return "timeout", None
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        if code in {401, 403}:
+            return "authentication_or_access", code
+        if code == 402:
+            return "quota_or_payment", code
+        if code == 400 and any(phrase in error.response.text[:4096].casefold() for phrase in (
+            "not enough credits", "insufficient credits", "credits exhausted", "no_more_credits",
+        )):
+            return "quota_or_payment", code
+        if code == 429:
+            return "rate_limited", code
+        return ("request_rejected" if 400 <= code < 500 else "provider_error"), code
+    if isinstance(error, (KeyError, TypeError, ValueError, AttributeError)):
+        return "invalid_response", None
+    return "error", None
+
+
+def _exception_type(error: Exception) -> str:
+    """Keep provider diagnostics useful without exposing messages or paths."""
+
+    name = type(error).__name__
+    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "Exception"
+
+
+def _search_result_links(payload: Any, path: tuple[str, ...], field: str) -> list[dict[str, str]]:
+    current = payload
+    for part in path:
+        if not isinstance(current, dict):
+            raise ValueError("malformed search response")
+        if part not in current:
+            return []
+        current = current[part]
+    if not isinstance(current, list):
+        raise ValueError("malformed search results")
+    return [{"href": item[field]} for item in current
+            if isinstance(item, dict) and isinstance(item.get(field), str) and item[field]]
+
+
+_MEETUP_DETAIL_PATH = re.compile(r"/[^/]+/events/\d+/?\Z", re.I)
+_EVENTBRITE_DETAIL_PATH = re.compile(r"/e/[^/]+/?\Z", re.I)
+_LUMA_EVENT_PATH = re.compile(r"/[a-z0-9_-]{2,100}/?\Z", re.I)
+_LUMA_LINK = re.compile(r"https://luma\.com/[a-z0-9_-]{2,100}(?=$|[\s)\]>\"',])", re.I)
+_LUMA_ACTION = re.compile(r"\b(?:apply|application|register|registration)\b", re.I)
+_OFFICIAL_LUMA = re.compile(r"\b(?:official\s+)?luma\s+(?:event|application|registration)\b", re.I)
+_APPLY_HERE = re.compile(r"\bapply\s+here\s*:?\s*\[?\s*$", re.I)
+
+
+def _known_event_detail_url(url: str, platform: str | None) -> bool:
+    """Recognize documented event paths where platform navigation is common."""
+
+    parsed = urlsplit(url)
+    if platform == "eventbrite":
+        return bool(_EVENTBRITE_DETAIL_PATH.fullmatch(parsed.path))
+    if platform == "meetup":
+        return bool(_MEETUP_DETAIL_PATH.fullmatch(parsed.path))
+    return False
+
+
+def _is_past_meetup_card(candidate: EventCandidate) -> bool:
+    """Do not turn an undated card explicitly marked as past into an event."""
+
+    return candidate.starts_at is None and any(
+        key.casefold() == "eventorigin" and "past" in value.casefold()
+        for key, value in parse_qsl(urlsplit(candidate.canonical_url).query)
+    )
+
+
+def _is_clearly_past(candidate: EventCandidate, observed_at: datetime) -> bool:
+    # Date-only feeds can parse to midnight before today's actual event. Keep
+    # a day's tolerance; the event policy remains the final visibility gate.
+    visibility_end = candidate.ends_at or candidate.starts_at
+    return bool(visibility_end and visibility_end < observed_at - timedelta(days=1))
+
+
+def _is_direct_event_result(
+    url: str, candidates: list[EventCandidate], platform: str | None
+) -> bool:
+    if _known_event_detail_url(url, platform):
+        return True
+    for candidate in candidates:
+        if not same_event_destination(candidate.canonical_url, url):
+            continue
+        for observation in _flattened_observations(candidate.evidence):
+            facts = observation.get("facts", {})
+            event = facts.get("event") if isinstance(facts, dict) else None
+            if (
+                isinstance(event, dict)
+                and facts.get("parser") == "json_ld"
+                and "event" in str(event.get("@type", "")).casefold()
+            ):
+                return True
+    return False
+
+
+def _explicit_luma_registration_urls(candidate: EventCandidate) -> list[str]:
+    """Use only an explicit official application link in this event's data."""
+
+    links: list[str] = []
+    if candidate.registration_url:
+        links.append(candidate.registration_url)
+    description = candidate.description or ""
+    for match in _LUMA_LINK.finditer(description):
+        context = description[max(0, match.start() - 120):match.start()]
+        if (_LUMA_ACTION.search(context) and _OFFICIAL_LUMA.search(context)) or _APPLY_HERE.search(context):
+            links.append(match.group())
+    urls: list[str] = []
+    for link in links:
+        try:
+            normalized = validate_url_syntax(link)
+            parsed = urlsplit(normalized)
+            if (
+                parsed.scheme != "https"
+                or parsed.hostname != "luma.com"
+                or parsed.port is not None
+                or parsed.query
+                or parsed.fragment
+                or not _LUMA_EVENT_PATH.fullmatch(parsed.path)
+            ):
+                continue
+        except UnsafeURL:
+            continue
+        if normalized not in urls:
+            urls.append(normalized)
+    return urls
+
+
+def _identity_title(title: str) -> str:
+    return re.sub(r"[^\w]+", "", title.casefold())
+
+
+def _external_registration_restriction(
+    external: EventCandidate, page_text: str
+) -> RegistrationState:
+    """Read restrictive structured/current status, never general page prose."""
+
+    restrictions: list[RegistrationState] = []
+    for observation in _flattened_observations(external.evidence):
+        facts = observation.get("facts", {})
+        node = facts.get("event") if isinstance(facts, dict) else None
+        if not isinstance(node, dict) or facts.get("parser") != "json_ld":
+            continue
+        event_status = _schema_registration_state(node.get("eventStatus"), None)
+        if event_status not in {RegistrationState.UNKNOWN, RegistrationState.OPEN}:
+            restrictions.append(event_status)
+        explicit = _text(node.get("registrationStatus") or node.get("registration_state"))
+        if explicit:
+            state = _registration_state(explicit)
+            if state not in {RegistrationState.UNKNOWN, RegistrationState.OPEN}:
+                restrictions.append(state)
+        offers = _as_list(node.get("offers"))
+        availability = [
+            _schema_registration_state(None, _text(offer.get("availability")))
+            for offer in offers if isinstance(offer, dict) and offer.get("availability")
+        ]
+        if availability and all(
+            state not in {RegistrationState.UNKNOWN, RegistrationState.OPEN}
+            for state in availability
+        ):
+            restrictions.extend(availability)
+    # Restrict visible labels to the registration widget itself. A description
+    # saying waitlisting is possible is not the current registration state.
+    soup = BeautifulSoup(page_text, "html.parser")
+    for scope in soup.select("[data-event-registration], [data-testid*='registration'], [class*='registration']"):
+        if scope.find_parent(["aside", "nav", "footer"]) or scope.find_parent(
+            class_=re.compile(r"(?:related|recommend|event-card)", re.I)
+        ):
+            continue
+        labels = [_label_value(scope, ("registration status", "registration", "status"))]
+        labels.extend(node.get_text(" ", strip=True) for node in scope.select("button, [role='status']"))
+        for label in labels:
+            if not label or len(label) > 60:
+                continue
+            state = _registration_state(label)
+            if state not in {RegistrationState.UNKNOWN, RegistrationState.OPEN}:
+                restrictions.append(state)
+    return max(restrictions, key=lambda state: _REGISTRATION_STATE_SEVERITY[state], default=RegistrationState.UNKNOWN)
+
+
+def _corroborate_registration(
+    candidate: EventCandidate, external: EventCandidate, url: str, page_text: str
+) -> EventCandidate | None:
+    if (
+        not candidate.starts_at
+        or not external.starts_at
+        or candidate.starts_at != external.starts_at
+        or not _identity_title(candidate.title)
+        or _identity_title(candidate.title) != _identity_title(external.title)
+        or not same_event_destination(external.canonical_url, url)
+    ):
+        return None
+    updated = candidate.model_copy(deep=True)
+    restriction = _external_registration_restriction(external, page_text)
+    updated.registration_state = max(
+        (updated.registration_state, restriction),
+        key=lambda state: _REGISTRATION_STATE_SEVERITY[state],
+    )
+    external_admission = candidate_admission_status(external)
+    updated.price_text = _combined_text(updated.price_text, external.price_text)
+    updated.is_explicitly_paid = (
+        updated.is_explicitly_paid
+        or external.is_explicitly_paid
+        or external_admission == "paid"
+        or _is_paid(updated.price_text)
+    )
+    updated.registration_url = url
+    structured: list[dict[str, Any]] = []
+    for observation in _flattened_observations(external.evidence):
+        facts = observation.get("facts", {})
+        node = facts.get("event") if isinstance(facts, dict) else None
+        if not isinstance(node, dict) or facts.get("parser") != "json_ld":
+            continue
+        item = {
+            key: node[key]
+            for key in ("eventStatus", "registrationStatus", "registration_state", "isAccessibleForFree")
+            if key in node and isinstance(node[key], (str, bool, int, float))
+        }
+        offers = [
+            {
+                key: offer[key]
+                for key in ("price", "priceCurrency", "availability")
+                if key in offer and isinstance(offer[key], (str, bool, int, float))
+            }
+            for offer in _as_list(node.get("offers"))[:12]
+            if isinstance(offer, dict)
+        ]
+        if offers:
+            item["offers"] = offers
+        structured.append(item)
+    # Do not replace the primary Meetup event node with a different canonical
+    # URL. Preserve an auditable, event-matched external observation separately.
+    corroboration = {
+        "source_url": url,
+        "title": external.title,
+        "starts_at": external.starts_at.isoformat(),
+        "admission_price": external.price_text,
+        "admission_status": external_admission,
+        "is_explicitly_paid": external.is_explicitly_paid or external_admission == "paid",
+        "registration_restriction": restriction.value,
+        "parser": external.evidence.facts.get("parser"),
+        "structured": structured,
+    }
+    if external_admission == "paid" and external.description:
+        corroboration["admission_description"] = external.description
+    observations = _flattened_observations(updated.evidence)
+    observations.append({
+        "source_url": url,
+        "observed_at": external.evidence.observed_at.isoformat(),
+        "facts": {
+            "parser": "registration_corroboration",
+            "admission_price": external.price_text,
+            "registration_corroboration": corroboration,
+        },
+    })
+    updated.evidence.facts["registration_corroboration"] = corroboration
+    updated.evidence.facts["merged_observations"] = observations
+    return updated
+
+
+def _is_secondary_event_candidate(candidate: EventCandidate, platform: str | None) -> bool:
+    if platform in {"meetup", "eventbrite"}:
+        return _known_event_detail_url(candidate.canonical_url, platform)
+    if candidate.starts_at is None:
+        return False
+    return any(
+        isinstance(facts := observation.get("facts"), dict)
+        and facts.get("parser") in {"json_ld", "embedded_json", "meetup:apollo"}
+        and isinstance(facts.get("event"), dict)
+        and "event" in str(facts["event"].get("@type", "")).casefold()
+        for observation in _flattened_observations(candidate.evidence)
+    )
 
 
 class SearchEventSource(EventSource):
@@ -573,24 +962,65 @@ class SearchEventSource(EventSource):
     async def fetch(self) -> FetchResult:
         if not self.definition.query:
             return FetchResult()
+        queries = [self.definition.query, *self.definition.search_queries]
+        query_index = self.discovery_cursor % len(queries)
+        query = queries[query_index]
+        coverage: dict[str, Any] = {
+            "search_query": query,
+            "next_cursor": (query_index + 1) % len(queries),
+            "provider_attempts": [],
+        }
+        self._provider_attempts = coverage["provider_attempts"]
         ddgs_error: Exception | None = None
         try:
             results = await asyncio.to_thread(
-                lambda: list(DDGS().text(self.definition.query, max_results=12))
+                lambda: list(DDGS(timeout=15).text(query, max_results=12))
             )
+            self._provider_attempts.append({"provider": "ddgs", "status": "success" if results else "empty"})
         except Exception as error:  # ddgs has no stable typed exception surface
             ddgs_error = error
+            self._provider_attempts.append({
+                "provider": "ddgs", "status": _search_error_status(error)[0],
+                "exception_type": _exception_type(error),
+            })
             results = []
         if not results:
-            results = await self._fallback_results(self.definition.query, ddgs_error)
+            try:
+                results = await self._fallback_results(query, ddgs_error)
+            except SourceFetchError as error:
+                error.coverage.update(coverage)
+                raise
         observed_at = datetime.now(UTC)
         candidates: list[EventCandidate] = []
         evidence: list[SourceEvidence] = []
+        calendar_hints: list[dict[str, str]] = []
         seen: set[str] = set()
-        for result in results:
-            destination = result.get("href") or result.get("url")
-            if not destination:
+        indexes: dict[str, int] = {}
+        visited_pages: set[str] = set()
+        attempted = failed = skipped = 0
+        for result in results[:12]:
+            if not isinstance(result, dict):
                 continue
+            destination = result.get("href") or result.get("url")
+            if not isinstance(destination, str) or not destination:
+                continue
+            try:
+                normalized = validate_url_syntax(destination)
+                if not _allowed_destination(normalized, self.allowed_domains):
+                    raise UnsafeURL("destination is outside this source's allowed domains")
+            except UnsafeURL:
+                # Search is intentionally broader than each fetch boundary;
+                # off-platform results are expected, not network failures.
+                skipped += 1
+                evidence.append(SourceEvidence(
+                    source_name=self.definition.name,
+                    source_url=destination,
+                    observed_at=observed_at,
+                    facts={"parser": "search_hydration", "rejected": "unsafe or outside source domain"},
+                ))
+                continue
+            destination = normalized
+            attempted += 1
             try:
                 response = await _request_redirect_checked(
                     self.client,
@@ -602,6 +1032,7 @@ class SearchEventSource(EventSource):
                     self.definition.rate_limit_seconds,
                 )
             except (httpx.HTTPError, SourceFetchError, UnsafeURL) as error:
+                failed += 1
                 evidence.append(
                     SourceEvidence(
                         source_name=self.definition.name,
@@ -612,6 +1043,7 @@ class SearchEventSource(EventSource):
                 )
                 continue
             if _is_interstitial(response.text):
+                failed += 1
                 evidence.append(
                     SourceEvidence(
                         source_name=self.definition.name,
@@ -621,6 +1053,7 @@ class SearchEventSource(EventSource):
                     )
                 )
                 continue
+            visited_pages.add(event_identity_url(str(response.url)))
             parsed = parse_event_page(
                 response.text,
                 str(response.url),
@@ -630,10 +1063,26 @@ class SearchEventSource(EventSource):
                 self.definition.source_timezone,
                 self.definition.date_dayfirst,
             )
-            for candidate in await self.validated_candidates(parsed):
-                if candidate.canonical_url not in seen:
+            if self.definition.search_detail_pages:
+                if _is_direct_event_result(str(response.url), parsed, self.definition.platform):
+                    parsed = [c for c in parsed if same_event_destination(c.canonical_url, str(response.url))]
+                parsed = [c for c in parsed if not _is_clearly_past(c, observed_at)]
+                if self.definition.platform == "eventbrite":
+                    parsed = [c for c in parsed if _known_event_detail_url(c.canonical_url, "eventbrite")]
+                if self.definition.platform == "meetup":
+                    parsed = [c for c in parsed if not _is_past_meetup_card(c)]
+            validated = await self.validated_candidates(parsed)
+            if self.definition.discover_calendars:
+                calendar_hints.extend(_luma_calendar_hints(response.text, str(response.url), validated))
+            for candidate in validated:
+                identity = event_identity_url(candidate.canonical_url)
+                if self.definition.search_detail_pages and identity in indexes:
+                    index = indexes[identity]
+                    candidates[index] = _merge_candidates(candidates[index], candidate)
+                elif candidate.canonical_url not in seen:
                     candidates.append(candidate)
                     seen.add(candidate.canonical_url)
+                    indexes[identity] = len(candidates) - 1
             evidence.append(
                 SourceEvidence(
                     source_name=self.definition.name,
@@ -642,7 +1091,141 @@ class SearchEventSource(EventSource):
                     facts={"parser": "search_hydration", "candidate_count": len(parsed)},
                 )
             )
-        return FetchResult(candidates=candidates, source_evidence=evidence)
+        coverage.update(search_results=len(results), search_results_skipped=skipped,
+                        detail_attempted=attempted, detail_failed=failed)
+        if self.definition.search_detail_pages:
+            candidates, details, detail_evidence, detail_hints = await self._hydrate_search_details(
+                candidates, visited_pages, observed_at
+            )
+            coverage.update(details)
+            evidence.extend(detail_evidence)
+            calendar_hints.extend(detail_hints)
+        return FetchResult(candidates=candidates, source_evidence=evidence,
+                           coverage=coverage, calendar_hints=calendar_hints)
+
+    async def _hydrate_search_details(
+        self,
+        candidates: list[EventCandidate],
+        visited_pages: set[str],
+        observed_at: datetime,
+    ) -> tuple[list[EventCandidate], dict[str, int], list[SourceEvidence], list[dict[str, str]]]:
+        """Hydrate a rotating, capped set of observed event/registration links."""
+
+        listing_candidates = sum(
+            not same_event_destination(candidate.source_url, candidate.canonical_url)
+            for candidate in candidates
+        )
+        # One fetch may corroborate more than one candidate, but never changes
+        # any candidate without an exact URL or strict cross-platform identity.
+        tasks: dict[tuple[str, str], dict[str, Any]] = {}
+        for index, candidate in enumerate(candidates):
+            if _is_clearly_past(candidate, observed_at):
+                continue
+            priority = (0, candidate.starts_at) if candidate.starts_at else (1, datetime.max.replace(tzinfo=UTC))
+            if (
+                event_identity_url(candidate.canonical_url) not in visited_pages
+                and not same_event_destination(candidate.source_url, candidate.canonical_url)
+                and _is_secondary_event_candidate(candidate, self.definition.platform)
+            ):
+                key = ("event", candidate.canonical_url)
+                task = tasks.setdefault(key, {"kind": "event", "url": candidate.canonical_url, "indexes": [], "priority": priority})
+                task["indexes"].append(index)
+                task["priority"] = min(task["priority"], priority)
+            if self.definition.registration_detail_domains:
+                for url in _explicit_luma_registration_urls(candidate):
+                    key = ("registration", url)
+                    task = tasks.setdefault(key, {"kind": "registration", "url": url, "indexes": [], "priority": priority})
+                    task["indexes"].append(index)
+                    task["priority"] = min(task["priority"], priority)
+        ordered = sorted(tasks.values(), key=lambda task: (
+            *task["priority"], 0 if task["kind"] == "registration" else 1, task["url"]
+        ))
+        offset = self.hydration_cursor % len(ordered) if ordered else 0
+        count = min(self.definition.search_detail_pages, len(ordered))
+        selected = [ordered[(offset + step) % len(ordered)] for step in range(count)] if ordered else []
+        evidence: list[SourceEvidence] = []
+        hints: list[dict[str, str]] = []
+        failures = 0
+        exact_robots = RobotsPolicy(self.client, self.safety, exact_hosts=True)
+        for task in selected:
+            target = task["url"]
+            external = task["kind"] == "registration"
+            allowed = set(self.definition.registration_detail_domains) if external else self.allowed_domains
+            try:
+                response = await _request_redirect_checked(
+                    self.client,
+                    target,
+                    self.safety,
+                    exact_robots if external else self.robots_policy,
+                    allowed,
+                    self.limiter,
+                    self.definition.rate_limit_seconds,
+                    exact_hosts=external,
+                )
+                if _is_interstitial(response.text):
+                    raise SourceFetchError("source returned CAPTCHA or interstitial")
+                final_url = str(response.url)
+                if external:
+                    parts = urlsplit(final_url)
+                    if parts.query or parts.fragment or not _LUMA_EVENT_PATH.fullmatch(parts.path):
+                        raise SourceFetchError("registration redirect is not a canonical event page")
+                parsed = parse_event_page(
+                    response.text, final_url, self.definition.name, observed_at,
+                    "luma" if external else self.definition.platform,
+                    self.definition.source_timezone, self.definition.date_dayfirst,
+                )
+                matching = [c for c in parsed if same_event_destination(c.canonical_url, final_url)]
+                if not matching:
+                    raise SourceFetchError("event page did not identify the requested event")
+                if not external:
+                    matching = await self.validated_candidates(matching)
+                    if not matching:
+                        raise SourceFetchError("event page had no valid in-scope candidate")
+                    if self.definition.discover_calendars:
+                        hints.extend(_luma_calendar_hints(response.text, final_url, matching))
+                applied = 0
+                for index in task["indexes"]:
+                    original = candidates[index]
+                    for found in matching:
+                        if external:
+                            merged = _corroborate_registration(original, found, final_url, response.text)
+                        elif same_event_destination(original.canonical_url, found.canonical_url):
+                            merged = _merge_candidates(original, found)
+                            # A later parse of the Meetup detail page may
+                            # default its registration link back to Meetup.
+                            # Keep the independently verified external URL.
+                            if original.registration_url and any(
+                                isinstance(observation.get("facts"), dict)
+                                and observation["facts"].get("registration_corroboration")
+                                for observation in _flattened_observations(original.evidence)
+                            ):
+                                merged.registration_url = original.registration_url
+                        else:
+                            merged = None
+                        if merged is not None:
+                            candidates[index] = merged
+                            original = merged
+                            applied += 1
+                if not applied:
+                    raise SourceFetchError("registration page did not match the source event")
+                facts = {"parser": "search_detail_hydration", "page_kind": "search_detail", "candidate_count": applied}
+                source_url = final_url
+            except (httpx.HTTPError, SourceFetchError, UnsafeURL) as error:
+                failures += 1
+                facts = {"parser": "search_detail_hydration", "page_kind": "search_detail", "rejected": str(error)}
+                source_url = target
+            evidence.append(SourceEvidence(
+                source_name=self.definition.name, source_url=source_url, observed_at=observed_at, facts=facts
+            ))
+        details = {
+            "listing_candidates": listing_candidates,
+            "secondary_detail_links_found": len(ordered),
+            "secondary_detail_attempted": len(selected),
+            "secondary_detail_failed": failures,
+            "secondary_detail_remaining": max(0, len(ordered) - len(selected)),
+            "detail_next_cursor": (offset + len(selected)) % len(ordered) if ordered else 0,
+        }
+        return candidates, details, evidence, hints
 
     async def _fallback_results(
         self, query: str, ddgs_error: Exception | None = None
@@ -654,17 +1237,25 @@ class SearchEventSource(EventSource):
             ("tavily", settings.tavily_api_key, self._search_tavily),
             ("exa", settings.exa_api_key, self._search_exa),
         )
-        errors = [f"ddgs: {ddgs_error}"] if ddgs_error is not None else []
+        errors = [f"ddgs: {_search_error_status(ddgs_error)[0]}"] if ddgs_error is not None else []
         search_succeeded = ddgs_error is None
+        attempts = getattr(self, "_provider_attempts", [])
         for provider, key, search in providers:
             if not key:
                 continue
             try:
                 results = await search(query, key)
-            except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
-                errors.append(f"{provider}: {error}")
+            except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError) as error:
+                status, code = _search_error_status(error)
+                attempts.append({
+                    "provider": provider, "status": status,
+                    "exception_type": _exception_type(error),
+                    **({"status_code": code} if code else {}),
+                })
+                errors.append(f"{provider}: {status}" + (f" ({code})" if code else ""))
                 continue
             search_succeeded = True
+            attempts.append({"provider": provider, "status": "success" if results else "empty"})
             if results:
                 return results
         if errors and not search_succeeded:
@@ -674,12 +1265,12 @@ class SearchEventSource(EventSource):
     async def _search_serper(self, query: str, key: str) -> list[dict[str, str]]:
         response = await self.client.post("https://google.serper.dev/search", headers={"X-API-KEY": key}, json={"q": query, "num": 12})
         response.raise_for_status()
-        return [{"href": x["link"]} for x in response.json().get("organic", []) if x.get("link")]
+        return _search_result_links(response.json(), ("organic",), "link")
 
     async def _search_brave(self, query: str, key: str) -> list[dict[str, str]]:
         response = await self.client.get("https://api.search.brave.com/res/v1/web/search", headers={"X-Subscription-Token": key}, params={"q": query, "count": 12})
         response.raise_for_status()
-        return [{"href": x["url"]} for x in response.json().get("web", {}).get("results", []) if x.get("url")]
+        return _search_result_links(response.json(), ("web", "results"), "url")
 
     async def _search_tavily(self, query: str, key: str) -> list[dict[str, str]]:
         response = await self.client.post(
@@ -688,12 +1279,12 @@ class SearchEventSource(EventSource):
             json={"query": query, "max_results": 12},
         )
         response.raise_for_status()
-        return [{"href": x["url"]} for x in response.json().get("results", []) if x.get("url")]
+        return _search_result_links(response.json(), ("results",), "url")
 
     async def _search_exa(self, query: str, key: str) -> list[dict[str, str]]:
         response = await self.client.post("https://api.exa.ai/search", headers={"x-api-key": key}, json={"query": query, "numResults": 12})
         response.raise_for_status()
-        return [{"href": x["url"]} for x in response.json().get("results", []) if x.get("url")]
+        return _search_result_links(response.json(), ("results",), "url")
 
 
 def make_source(
@@ -702,11 +1293,15 @@ def make_source(
     robots_policy: RobotsPolicy | None = None,
     safety: URLSafety | None = None,
     limiter: RequestLimiter | None = None,
+    *,
+    discovery_cursor: int = 0,
 ) -> EventSource:
     if definition.adapter == "public_page":
-        return PublicPageEventSource(definition, client, robots_policy, safety, limiter)
+        return PublicPageEventSource(definition, client, robots_policy, safety, limiter,
+                                     discovery_cursor=discovery_cursor)
     if definition.adapter == "search":
-        return SearchEventSource(definition, client, robots_policy, safety, limiter)
+        return SearchEventSource(definition, client, robots_policy, safety, limiter,
+                                 discovery_cursor=discovery_cursor)
     raise ValueError(f"unsupported source adapter: {definition.adapter}")
 
 
@@ -1090,7 +1685,16 @@ def _semantic_candidate(
         ("registration", "registration status", "applications", "application status", "status"),
     )
     page_text = soup.get_text(" ", strip=True)
-    registration_state = _registration_state(registration_state_text or page_text)
+    # Meetup descriptions often contain generic waitlist language (for example,
+    # that waitlisted participants will receive confirmation). It describes a
+    # possible process, not this event's current RSVP state. For Meetup pages,
+    # only an explicit status label may provide semantic registration evidence;
+    # Apollo structured state is merged separately below.
+    registration_state = _registration_state(
+        registration_state_text
+        if registration_state_text
+        else ("" if platform == "meetup" else page_text)
+    )
     deadline = _label_time(
         _label_value(soup, ("registration deadline", "apply by", "sales end", "applications close")),
         tz,
@@ -1469,6 +2073,24 @@ def parse_event_page(
         for node in _json_nodes(payload):
             candidate = _candidate_from_mapping(node, page_url, source_name, observed_at, parser_name, tz)
             if candidate:
+                # Some Meetup pages expose JSON-LD alongside Apollo. Generic
+                # description prose can look like a current state to the
+                # shared schema parser; keep it unknown when Meetup supplied
+                # no structured registration evidence.
+                if platform == "meetup" and parser_name in {"json_ld", "embedded_json"}:
+                    explicit_state = _text(
+                        node.get("registrationStatus") or node.get("registration_state") or node.get("eventStatus")
+                    )
+                    offers = _as_list(node.get("offers") or node.get("ticket") or node.get("pricing") or node.get("tickets"))
+                    _, _, availability, _, _ = _offer_values(offers, tz)
+                    structured_state = (
+                        _registration_state(explicit_state or "") != RegistrationState.UNKNOWN
+                        or _schema_registration_state(node.get("eventStatus"), availability)
+                        != RegistrationState.UNKNOWN
+                        or node.get("isRegistrationOpen") is True
+                    )
+                    if not structured_state:
+                        candidate.registration_state = RegistrationState.UNKNOWN
                 candidates.append(candidate)
     candidates.extend(_html_card_candidates(soup, page_url, source_name, observed_at, platform, tz))
     if semantic := _semantic_candidate(soup, page_url, source_name, observed_at, platform, tz, dayfirst):

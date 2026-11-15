@@ -45,11 +45,14 @@ class _RecordingDiscovery:
         self.delay = delay
         self.fail = fail
         self.discovery_calls = 0
+        self.backfill_calls = 0
         self.refresh_calls = 0
         self.in_flight = 0
         self.max_in_flight = 0
+        self.calls: list[str] = []
 
     async def run_discovery(self, force: bool = False) -> dict[str, int]:
+        self.calls.append("discovery")
         self.discovery_calls += 1
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
@@ -61,7 +64,13 @@ class _RecordingDiscovery:
         return {}
 
     async def refresh_known_events(self, limit: int = 50) -> dict[str, int]:
+        self.calls.append("refresh")
         self.refresh_calls += 1
+        return {}
+
+    async def run_initial_backfill(self) -> dict[str, int]:
+        self.calls.append("backfill")
+        self.backfill_calls += 1
         return {}
 
 
@@ -91,7 +100,9 @@ async def test_discover_and_refresh_job_is_wired_and_runs_discovery_then_refresh
     discovery = scheduler.discovery
     await scheduler.discover_and_refresh()
     assert discovery.discovery_calls == 1
+    assert discovery.backfill_calls == 1
     assert discovery.refresh_calls == 1
+    assert discovery.calls == ["discovery", "backfill", "refresh"]
 
 
 @pytest.mark.asyncio
@@ -110,7 +121,9 @@ async def test_startup_runs_forced_discovery_then_refresh_and_digest_recovery():
     scheduler = _make_scheduler(discovery)
     await scheduler.startup()
     assert discovery.discovery_calls == 1
+    assert discovery.backfill_calls == 1
     assert discovery.refresh_calls == 1
+    assert discovery.calls == ["discovery", "backfill", "refresh"]
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from eventfinder.config import SourceDefinition, SourcesRegistry, get_sources_registry
+from eventfinder.discovery_store import mark_calendar_attempt, upsert_calendar
 from eventfinder.migrations import upgrade_database
 from eventfinder.models import Event, SourceRun
 from eventfinder.policy import assess_candidate
@@ -137,6 +138,153 @@ def test_healthz_requires_priority_source_quorum(tmp_path, monkeypatch, total, f
     assert len(payload["priority_sources"]) == total
 
 
+def test_source_health_shows_missing_search_and_discovered_calendar_profiles(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'discovery-coverage.sqlite3'}"
+    upgrade_database(database_url)
+    app = create_app(database_url=database_url, start_scheduler=False)
+    with Session(app.state.engine) as session:
+        calendar = upsert_calendar(
+            session,
+            url="https://luma.com/newbuilders",
+            event_url="https://luma.com/eventbuilders",
+            parent_source="luma_bengaluru_search",
+            observed_at=datetime.now(UTC),
+        )
+    with TestClient(app) as client:
+        sources_response = client.get("/api/sources")
+        health_response = client.get("/healthz")
+
+    payload = sources_response.json()
+    profiles = {item["source_name"]: item for item in payload["sources"]}
+    assert sources_response.status_code == 200
+    assert profiles["luma_bengaluru_search"]["status"] == "missing"
+    assert profiles["luma_bengaluru_search"]["active"] is True
+    assert profiles[calendar.source_name]["status"] == "missing"
+    assert profiles[calendar.source_name]["calendar_url"] == calendar.url
+    assert profiles[calendar.source_name]["calendar_parent_source"] == "luma_bengaluru_search"
+    assert profiles[calendar.source_name]["calendar_discovered_from"] == "https://luma.com/eventbuilders"
+    assert payload["discovery_coverage"]["status"] == "degraded"
+    assert payload["discovery_coverage"]["calendar_status"] == "degraded"
+    assert payload["discovery_coverage"]["organizer_calendar_queue"] == {
+        "tracked": 1,
+        "limit": 25,
+        "due_now": 1,
+        "due_next_cycle": 1,
+        "deferred_by_budget": 0,
+        "attempted": 0,
+    }
+    assert "discovery_coverage" in health_response.json()
+
+
+def test_calendar_cooldown_limits_queue_to_calendars_due_now(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'calendar-cooldown.sqlite3'}"
+    upgrade_database(database_url)
+    app = create_app(database_url=database_url, start_scheduler=False)
+    now = datetime.now(UTC)
+    with Session(app.state.engine) as session:
+        calendars = [
+            upsert_calendar(
+                session,
+                url=f"https://luma.com/builders{index}",
+                event_url=f"https://luma.com/event{index}",
+                parent_source="luma_bengaluru_search",
+                observed_at=now - timedelta(days=index),
+            )
+            for index in range(3)
+        ]
+        mark_calendar_attempt(session, calendars[0].url, now - timedelta(hours=2))
+        mark_calendar_attempt(session, calendars[1].url, now - timedelta(hours=7))
+    with TestClient(app) as client:
+        coverage = client.get("/api/sources").json()["discovery_coverage"]
+
+    queue = coverage["organizer_calendar_queue"]
+    assert queue["tracked"] == 3
+    assert queue["attempted"] == 2
+    assert queue["due_now"] == 2
+    assert queue["due_next_cycle"] == 2
+    assert queue["deferred_by_budget"] == 0
+
+
+def test_discovered_calendar_fetch_error_is_reflected_in_coverage_health(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'calendar-error.sqlite3'}"
+    upgrade_database(database_url)
+    app = create_app(database_url=database_url, start_scheduler=False)
+    with Session(app.state.engine) as session:
+        calendar = upsert_calendar(
+            session,
+            url="https://luma.com/builderserror",
+            event_url="https://luma.com/eventerror",
+            parent_source="luma_bengaluru_search",
+            observed_at=datetime.now(UTC),
+        )
+        source_name, calendar_url = calendar.source_name, calendar.url
+        run = start_source_run(session, calendar.source_name)
+        finish_source_run(session, run, error="public calendar unavailable")
+    with TestClient(app) as client:
+        coverage = client.get("/api/sources").json()["discovery_coverage"]
+
+    assert coverage["status"] == "degraded"
+    assert coverage["calendar_status"] == "degraded"
+    assert coverage["calendar_profiles_errors"] == 1
+    profile = coverage["calendar_profiles"][0]
+    assert profile["source_name"] == source_name
+    assert profile["state"] == "error"
+    assert profile["calendar_url"] == calendar_url
+    assert profile["parent_source"] == "luma_bengaluru_search"
+    assert profile["discovered_from"] == "https://luma.com/eventerror"
+
+
+def test_search_coverage_exposes_provider_outcomes_and_marks_removed_profiles_historical(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'search-health.sqlite3'}"
+    upgrade_database(database_url)
+    app = create_app(database_url=database_url, start_scheduler=False)
+    profile = next(
+        source for source in get_sources_registry().sources
+        if source.name == "luma_bengaluru_search"
+    )
+    with Session(app.state.engine) as session:
+        run = start_source_run(session, profile.name)
+        finish_source_run(
+            session,
+            run,
+            fetched_count=0,
+            error="public search providers unavailable",
+            coverage={
+                "search_query": profile.query,
+                "next_cursor": 1,
+                "provider_attempts": [
+                    {"provider": "serper", "status": "quota_or_payment", "status_code": 402,
+                     "exception_type": "HTTPStatusError"}
+                ],
+            },
+        )
+        historical = start_source_run(session, "luma_sarvam")
+        finish_source_run(session, historical, fetched_count=1, accepted_count=1)
+    with TestClient(app) as client:
+        response = client.get("/api/sources")
+        dashboard = client.get("/")
+
+    payload = response.json()
+    profiles = {item["source_name"]: item for item in payload["sources"]}
+    assert profiles[profile.name]["coverage"]["provider_attempts"] == [
+        {"provider": "serper", "status": "quota_or_payment", "status_code": 402,
+         "exception_type": "HTTPStatusError"}
+    ]
+    assert profiles["luma_sarvam"]["status"] == "inactive"
+    assert profiles["luma_sarvam"]["active"] is False
+    luma_coverage = next(
+        item for item in payload["discovery_coverage"]["search_profiles"]
+        if item["source_name"] == profile.name
+    )
+    assert luma_coverage["state"] == "error"
+    assert luma_coverage["providers"] == [
+        {"provider": "serper", "status": "quota_or_payment", "status_code": 402,
+         "exception_type": "HTTPStatusError"}
+    ]
+    assert "luma_sarvam" in dashboard.text
+    assert "historical" in dashboard.text
+
+
 def test_healthz_freshness_uses_each_enabled_source_cadence(tmp_path, monkeypatch):
     definitions = [
         SourceDefinition(name="frequent", adapter="public_page", url="https://fast.example.test/", priority=True, cadence_hours=3),
@@ -214,4 +362,4 @@ def test_clean_temp_database_is_created_by_alembic_only(tmp_path):
     upgrade_database(database_url)
     app = create_app(database_url=database_url, start_scheduler=False)
     with Session(app.state.engine) as session:
-        assert session.exec(text("SELECT version_num FROM alembic_version")).one()[0] == "0002_digest_delivery_change_ids"
+        assert session.exec(text("SELECT version_num FROM alembic_version")).one()[0] == "0003_discovery_coverage"

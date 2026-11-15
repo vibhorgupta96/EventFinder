@@ -139,6 +139,56 @@ def test_detail_page_merges_semantic_labels_with_apollo_evidence():
     assert candidate.evidence.facts["parser"] == "meetup:apollo"
 
 
+def test_generic_waitlist_description_does_not_override_unknown_apollo_state():
+    html = (FIXTURES / "meetup_group_event_detail.html").read_text(encoding="utf-8")
+    html = html.replace(
+        "Python and AI engineering talks and hands-on sessions: Zero Setting Meetup.",
+        "Python and AI engineering talks. Waitlisted participants will receive confirmation.",
+    )
+    html = html.replace("</main>", "<p>Waitlisted participants will receive confirmation.</p></main>")
+    candidates = _parse(html, EVENT_URL)
+    assert len(candidates) == 1
+    assert candidates[0].registration_state.value == "unknown"
+
+def test_meetup_jsonld_without_registration_state_ignores_waitlist_prose():
+    html = (FIXTURES / "meetup_group_event_detail.html").read_text(encoding="utf-8")
+    html = html.replace(
+        "Python and AI engineering talks and hands-on sessions: Zero Setting Meetup.",
+        "Python and AI engineering talks. Waitlisted participants will receive confirmation.",
+    )
+    html = html.replace("</main>", "<p>Waitlisted participants will receive confirmation.</p></main>")
+    jsonld = {
+        "@context": "https://schema.org",
+        "@type": "Event",
+        "name": "Python Meetup Zero Setting Meetup",
+        "url": EVENT_URL,
+        "description": "Waitlisted participants will receive confirmation.",
+        "startDate": "2026-11-11T10:30:00+05:30",
+    }
+    html = html.replace("</head>", f'<script type="application/ld+json">{json.dumps(jsonld)}</script></head>')
+    candidates = _parse(html, EVENT_URL)
+    assert len(candidates) == 1
+    assert candidates[0].registration_state.value == "unknown"
+
+    jsonld["registrationStatus"] = "WAITLIST"
+    structured_html = (FIXTURES / "meetup_group_event_detail.html").read_text(encoding="utf-8")
+    structured_html = structured_html.replace(
+        "</head>", f'<script type="application/ld+json">{json.dumps(jsonld)}</script></head>'
+    )
+    candidates = _parse(structured_html, EVENT_URL)
+    assert candidates[0].registration_state.value == "waitlist"
+
+
+def test_explicit_meetup_registration_label_remains_actionable():
+    html = (FIXTURES / "meetup_group_event_detail.html").read_text(encoding="utf-8")
+    html = html.replace(
+        "</dl>", "<dt>Registration</dt><dd>Waitlist</dd></dl>"
+    )
+    candidates = _parse(html, EVENT_URL)
+    assert len(candidates) == 1
+    assert candidates[0].registration_state.value == "waitlist"
+
+
 def test_detail_event_outside_the_page_group_is_ignored():
     html = (FIXTURES / "meetup_group_event_detail.html").read_text(encoding="utf-8")
     other = _parse(html, "https://www.meetup.com/other-group/events/101/")

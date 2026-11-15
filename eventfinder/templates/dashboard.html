@@ -58,8 +58,28 @@
       </section>
       {% endfor %}
 
+      <section class="event-section">
+        <h2>Discovery coverage <span>{{ discovery_coverage.status }}</span></h2>
+        <p class="small">Search profiles: {{ discovery_coverage.search_status }} · {{ discovery_coverage.search_profiles_fresh }} fresh of {{ discovery_coverage.search_profiles_total }}</p>
+        <p class="small">Organizer calendars: {{ discovery_coverage.calendar_status }} · {{ discovery_coverage.calendar_profiles_fresh }} fresh of {{ discovery_coverage.calendar_profiles_total }} · {{ discovery_coverage.calendar_profiles_errors }} errors · {{ discovery_coverage.calendar_profiles_stale }} stale · {{ discovery_coverage.calendar_profiles_missing }} awaiting first check</p>
+        <p class="small">Automatic calendar queue: {{ discovery_coverage.organizer_calendar_queue.tracked }} of {{ discovery_coverage.organizer_calendar_queue.limit }} tracked · {{ discovery_coverage.organizer_calendar_queue.due_now }} due · up to {{ discovery_coverage.organizer_calendar_queue.due_next_cycle }} checked per cycle</p>
+        <div class="source-grid">
+          {% for profile in discovery_coverage.search_profiles %}
+          <article class="source {{ profile.state }}">
+            <h3>{{ profile.source_name }}</h3>
+            <p>{{ profile.state }}</p>
+            {% if profile.query %}<p class="small">Query: {{ profile.query }}</p>{% endif %}
+            <p class="small">Query rotation: {{ profile.queries_total }} variants</p>
+            <p class="small">Initial backfill: {{ profile.backfill.completed }} of {{ profile.backfill.total }} queries complete · {{ profile.backfill.remaining }} remaining</p>
+            {% if profile.providers %}<p class="small">Providers: {% for provider in profile.providers %}{{ provider.provider }} {{ provider.status }}{% if provider.status_code %} ({{ provider.status_code }}){% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+            {% if profile.results_checked %}<p class="small">Results checked: {{ profile.results_checked }} · failed: {{ profile.results_failed }}</p>{% endif %}
+          </article>
+          {% endfor %}
+        </div>
+      </section>
+
       <section class="event-section"><h2>Source health <span>{{ source_health | length }}</span></h2>
-        <div class="source-grid">{% for source in source_health %}<article class="source {{ source.status }}"><h3>{{ source.source_name }}</h3><p>{{ source.status }}</p><p class="small">{{ source.accepted_count }} accepted · {{ source.fetched_count }} fetched</p>{% if source.error %}<p class="small">{{ source.error }}</p>{% endif %}</article>{% else %}<p class="empty">No source run has completed.</p>{% endfor %}</div>
+        <div class="source-grid">{% for source in source_health %}<article class="source {{ source.status }}"><h3>{{ source.source_name }}</h3><p>{{ source.status }}{% if not source.active %} · historical{% endif %}</p><p class="small">{{ source.accepted_count }} accepted · {{ source.fetched_count }} fetched</p>{% if source.coverage.detail_links_found is defined %}<p class="small">Details: {{ source.coverage.detail_attempted }} checked · {{ source.coverage.detail_remaining }} remaining</p>{% endif %}{% if source.error %}<p class="small">{{ source.error }}</p>{% endif %}</article>{% else %}<p class="empty">No source run has completed.</p>{% endfor %}</div>
       </section>
     </main>
   </body>

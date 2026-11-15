@@ -604,6 +604,206 @@ async def test_terminal_updates_require_successful_prior_notification(session, h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previously_notified", [False, True])
+async def test_sold_out_updates_are_suppressed_with_or_without_prior_delivery(session, previously_notified):
+    event, prior = _saved(session)
+    event.registration_state = "sold_out"
+    if previously_notified:
+        prior.digested_at = NOW - timedelta(days=1)
+        run = DigestRun(digest_date="2026-10-02", status="sent", event_change_ids=[prior.id])
+        session.add(run)
+        session.flush()
+        session.add(DigestDelivery(digest_run_id=run.id, chunk_index=0, body="PRIOR MESSAGE",
+                                  event_change_ids=[prior.id], sent_at=NOW - timedelta(days=1)))
+    sold_out = EventChange(event_id=event.id, change_type="registration_state",
+                           old_value="open", new_value="sold_out")
+    session.add_all([event, prior, sold_out])
+    session.commit()
+
+    class Sender:
+        bodies = []
+
+        async def send(self, body):
+            self.bodies.append(body)
+            return "fixture"
+
+    sender = Sender()
+    result = await DigestService(lambda: session, sender).send_daily_digest(now=NOW)
+    assert result["status"] == "silent"
+    assert sender.bodies == []
+    assert sold_out.digested_at is None
+    assert event.registration_state == "sold_out"
+
+
+@pytest.mark.asyncio
+async def test_mixed_digest_sends_eligible_events_without_sold_out_update(session):
+    sold_out_event, _ = _saved(session, "Sold Out Workshop")
+    sold_out_event.registration_state = "sold_out"
+    sold_out = EventChange(event_id=sold_out_event.id, change_type="registration_state",
+                           old_value="open", new_value="sold_out")
+    eligible_event, eligible = _saved(session, "Eligible AI Workshop")
+    session.add_all([sold_out_event, sold_out, eligible_event, eligible])
+    session.commit()
+
+    class Sender:
+        bodies = []
+
+        async def send(self, body):
+            self.bodies.append(body)
+            return "fixture"
+
+    sender = Sender()
+    result = await DigestService(lambda: session, sender).send_daily_digest(now=NOW)
+    assert result["status"] == "sent"
+    assert len(sender.bodies) == 1
+    assert "Eligible AI Workshop" in sender.bodies[0]
+    assert "Sold Out Workshop" not in sender.bodies[0]
+    assert sold_out.digested_at is None
+    assert eligible.digested_at is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("run_status", "legacy"), [
+    ("pending", False), ("pending", True), ("partial", False), ("partial", True),
+])
+async def test_saved_retry_strips_sold_out_content_and_preserves_sent_history(session, run_status, legacy):
+    sold_out_event, sold_out = _saved(session, "Sold Out Workshop")
+    sold_out_event.registration_state = "sold_out"
+    eligible_event, eligible = _saved(session, "Eligible AI Workshop")
+    run = DigestRun(digest_date="2026-10-03", status=run_status,
+                    event_change_ids=[sold_out.id, eligible.id])
+    session.add(run)
+    session.flush()
+    history = DigestDelivery(digest_run_id=run.id, chunk_index=0, body="SENT HISTORY",
+                             event_change_ids=[], sent_at=NOW - timedelta(minutes=1))
+    retry = DigestDelivery(digest_run_id=run.id, chunk_index=1,
+                           body="FROZEN SOLD-OUT AND ELIGIBLE CONTENT",
+                           event_change_ids=None if legacy else [sold_out.id, eligible.id])
+    session.add_all([sold_out_event, eligible_event, history, retry])
+    session.commit()
+
+    class Sender:
+        bodies = []
+
+        async def send(self, body):
+            self.bodies.append(body)
+            return "fixture"
+
+    sender = Sender()
+    result = await DigestService(lambda: session, sender).send_daily_digest(now=NOW)
+    assert result["status"] == "sent"
+    assert len(sender.bodies) == 1
+    assert "Eligible AI Workshop" in sender.bodies[0]
+    assert "Sold Out Workshop" not in sender.bodies[0]
+    assert history.body == "SENT HISTORY"
+    assert history.sent_at is not None
+    assert sold_out.digested_at is None
+    assert eligible.digested_at is not None
+
+
+@pytest.mark.asyncio
+async def test_failed_carry_strips_sold_out_content_and_keeps_eligible_change(session):
+    sold_out_event, sold_out = _saved(session, "Sold Out Workshop")
+    sold_out_event.registration_state = "sold_out"
+    eligible_event, eligible = _saved(session, "Eligible AI Workshop")
+    prior = DigestRun(digest_date="2026-10-02", status="failed",
+                      event_change_ids=[sold_out.id, eligible.id])
+    session.add(prior)
+    session.flush()
+    frozen = DigestDelivery(digest_run_id=prior.id, chunk_index=0,
+                            body="FROZEN SOLD-OUT AND ELIGIBLE CONTENT",
+                            event_change_ids=[sold_out.id, eligible.id], attempt_count=3)
+    session.add_all([sold_out_event, eligible_event, frozen])
+    session.commit()
+
+    class Sender:
+        bodies = []
+
+        async def send(self, body):
+            self.bodies.append(body)
+            return "fixture"
+
+    sender = Sender()
+    result = await DigestService(lambda: session, sender).send_daily_digest(now=NOW)
+    assert result["status"] == "sent"
+    assert len(sender.bodies) == 1
+    assert "Eligible AI Workshop" in sender.bodies[0]
+    assert "Sold Out Workshop" not in sender.bodies[0]
+    assert frozen.sent_at is None
+    assert sold_out.digested_at is None
+    assert eligible.digested_at is not None
+    assert prior.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_reopened_event_can_notify_again_after_sold_out(session):
+    event, prior = _saved(session, "Reopened AI Workshop")
+    event.registration_state = "open"
+    prior.digested_at = NOW - timedelta(days=1)
+    reopened = EventChange(event_id=event.id, change_type="registration_state",
+                           old_value="sold_out", new_value="open")
+    session.add_all([event, prior, reopened])
+    session.commit()
+
+    class Sender:
+        bodies = []
+
+        async def send(self, body):
+            self.bodies.append(body)
+            return "fixture"
+
+    sender = Sender()
+    result = await DigestService(lambda: session, sender).send_daily_digest(now=NOW)
+    assert result["status"] == "sent"
+    assert len(sender.bodies) == 1
+    assert "Reopened AI Workshop" in sender.bodies[0]
+    assert "Registration: open" in sender.bodies[0]
+    assert reopened.digested_at is not None
+
+
+@pytest.mark.asyncio
+async def test_frozen_sold_out_retry_after_reopening_only_reports_reopening(session):
+    event, initial = _saved(session, "Reopened AI Workshop")
+    initial.digested_at = NOW - timedelta(days=2)
+    sold_out = EventChange(event_id=event.id, change_type="registration_state",
+                           old_value="open", new_value="sold_out")
+    event.registration_state = "sold_out"
+    session.add_all([event, initial, sold_out])
+    session.flush()
+    event.registration_state = "open"
+    reopened = EventChange(event_id=event.id, change_type="registration_state",
+                           old_value="sold_out", new_value="open")
+    session.add(reopened)
+    session.flush()
+    run = DigestRun(digest_date="2026-10-03", status="pending",
+                    event_change_ids=[sold_out.id, reopened.id])
+    session.add_all([event, run])
+    session.flush()
+    frozen = DigestDelivery(digest_run_id=run.id, chunk_index=0,
+                            body="FROZEN: Registration: sold out",
+                            event_change_ids=[sold_out.id, reopened.id])
+    session.add(frozen)
+    session.commit()
+
+    class Sender:
+        bodies = []
+
+        async def send(self, body):
+            self.bodies.append(body)
+            return "fixture"
+
+    sender = Sender()
+    result = await DigestService(lambda: session, sender).send_daily_digest(now=NOW)
+    assert result["status"] == "sent"
+    assert len(sender.bodies) == 1
+    assert "Reopened AI Workshop" in sender.bodies[0]
+    assert "Registration: open" in sender.bodies[0]
+    assert "Registration: sold out" not in sender.bodies[0]
+    assert sold_out.digested_at is None
+    assert reopened.digested_at is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("run_status", ["pending", "partial", "failed"])
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_saved_retry_revalidates_bad_rows_and_preserves_sent_history(session, run_status, legacy):

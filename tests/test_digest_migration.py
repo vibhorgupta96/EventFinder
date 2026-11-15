@@ -34,7 +34,7 @@ def test_existing_digest_delivery_upgrades_with_unknown_mapping(tmp_path):
         )).one()
         assert row == ("saved body", 1, None)
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "0002_digest_delivery_change_ids"
+            "0003_discovery_coverage"
         )
 
 

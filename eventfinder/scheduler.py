@@ -33,6 +33,7 @@ class EventFinderScheduler:
         try:
             async with self._discovery_lock:
                 await self.discovery.run_discovery()
+                await self.discovery.run_initial_backfill()
                 await self.discovery.refresh_known_events()
         except Exception:
             logger.exception("Scheduled discovery failed")
@@ -59,6 +60,7 @@ class EventFinderScheduler:
         try:
             async with self._discovery_lock:
                 await self.discovery.run_discovery(force=True)
+                await self.discovery.run_initial_backfill()
                 await self.discovery.refresh_known_events()
         except Exception:
             logger.exception("Startup discovery failed")

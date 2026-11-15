@@ -38,6 +38,9 @@ NEW_SOURCE_NAMES = (
     "meetup_kafka_data_ai_bangalore",
     "meetup_apache_airflow_bangalore",
     "meetup_kong_bengaluru",
+    "luma_bengaluru_search",
+    "meetup_bengaluru_search",
+    "hackathons_bengaluru_search",
 )
 DEFERRED_SOURCE_NAMES = {
     "open_source_india",
@@ -52,18 +55,28 @@ ENABLED_NEW_SOURCE_NAMES = tuple(
 
 def test_builtin_source_registry_keeps_deferred_contracts_out_of_active_coverage():
     registry = get_sources_registry()
-    assert len(registry.sources) == 35
+    assert len(registry.sources) == 38
     assert {source.name for source in registry.sources}.issuperset(NEW_SOURCE_NAMES)
     enabled_names = {source.name for source in registry.sources if source.enabled}
-    assert len(enabled_names) == 30
+    assert len(enabled_names) == 33
     assert "meetup_bengaluru" not in enabled_names
     assert DEFERRED_SOURCE_NAMES.isdisjoint(enabled_names)
     assert set(ENABLED_NEW_SOURCE_NAMES).issubset(enabled_names)
+    assert not {"luma_sarvam", "luma_portkey", "luma_apify"}.intersection(enabled_names)
 
 
 @pytest.mark.parametrize("source_name", ENABLED_NEW_SOURCE_NAMES)
 def test_each_new_source_has_a_deliberate_public_page_contract(source_name):
     source = next(source for source in get_sources_registry().sources if source.name == source_name)
+    if source.adapter == "search":
+        assert source.query
+        assert source.allowed_domains
+        assert len(source.search_queries) <= 12
+        assert all("site:" not in query.casefold() for query in [source.query, *source.search_queries])
+        assert source.max_pages == 1
+        assert not source.detail_link_selectors
+        assert not source.detail_link_prefixes
+        return
     assert source.adapter == "public_page"
     assert source.url and source.allowed_domains
     assert source.max_pages == 1
@@ -117,6 +130,30 @@ def test_new_source_registration_exceptions_are_narrow_and_explicit():
     assert "ocgroups.dev" not in next(
         organizer for organizer in get_organizers_registry().organizers if organizer.name == "Cloud Native Computing Foundation"
     ).domains
+
+
+def test_general_search_profiles_rotate_plain_queries_with_narrow_domain_boundaries():
+    sources = {source.name: source for source in get_sources_registry().sources}
+    luma = sources["luma_bengaluru_search"]
+    meetup = sources["meetup_bengaluru_search"]
+    hackathons = sources["hackathons_bengaluru_search"]
+    assert luma.platform == "luma" and luma.discover_calendars
+    assert luma.allowed_domains == ["luma.com"]
+    assert meetup.platform == "meetup"
+    assert meetup.allowed_domains == ["meetup.com"]
+    assert hackathons.allowed_domains == ["devfolio.co", "unstop.com"]
+    eventbrite = sources["eventbrite_search"]
+    for source in (luma, meetup, hackathons, eventbrite):
+        assert source.adapter == "search"
+        assert source.query and source.search_queries
+        assert all("site:" not in query.casefold() for query in (source.query, *source.search_queries))
+        assert source.enabled and not source.priority
+
+
+def test_every_enabled_public_listing_with_detail_cap_uses_persistent_rotation():
+    for source in get_sources_registry().sources:
+        if source.enabled and source.adapter == "public_page" and source.max_detail_pages:
+            assert source.rotate_details is True, source.name
 
 
 def test_source_config_rejects_invalid_adapter_url_detail_and_duplicate_contracts():
@@ -210,7 +247,9 @@ def test_community_chapter_sources_hydrate_only_own_upcoming_events(source_name)
 def test_meetup_group_sources_are_group_scoped():
     sources = [
         source for source in get_sources_registry().sources
-        if source.name.startswith("meetup_") and source.name != "meetup_bengaluru"
+        if source.name.startswith("meetup_")
+        and source.name != "meetup_bengaluru"
+        and source.adapter == "public_page"
     ]
     assert len(sources) == 7
     for source in sources:

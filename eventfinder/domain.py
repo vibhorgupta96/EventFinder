@@ -409,6 +409,8 @@ def free_only_from_meetup_fee_settings(candidate: EventCandidate) -> bool:
 class FetchResult(BaseModel):
     candidates: list[EventCandidate] = Field(default_factory=list)
     source_evidence: list[SourceEvidence] = Field(default_factory=list)
+    coverage: dict[str, Any] = Field(default_factory=dict)
+    calendar_hints: list[dict[str, str]] = Field(default_factory=list)
 
 
 class AIClassification(BaseModel):

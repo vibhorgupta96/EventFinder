@@ -27,7 +27,8 @@ from eventfinder.config import (
     get_sources_registry,
 )
 from eventfinder.db import make_engine
-from eventfinder.models import Event
+from eventfinder.discovery_store import backfill_progress, list_calendars
+from eventfinder.models import DiscoveredCalendar, Event
 from eventfinder.repository import list_events, source_health
 from eventfinder.scheduler import EventFinderScheduler
 from eventfinder.service import DiscoveryService
@@ -111,6 +112,163 @@ def _sections(session: Session, limit: int) -> dict[str, list[Event]]:
     }
 
 
+def _source_health_view(session: Session, definitions) -> list[dict[str, object]]:
+    """Show current profiles, undiscovered-run state, and retained history."""
+
+    rows = source_health(session)
+    calendars = list_calendars(session)
+    active: dict[str, DiscoveredCalendar | None] = {
+        definition.name: None for definition in definitions if definition.enabled
+    }
+    active.update({calendar.source_name: calendar for calendar in calendars})
+    by_name = {str(row["source_name"]): row for row in rows}
+    result: list[dict[str, object]] = []
+    for name, calendar in active.items():
+        row = dict(by_name.pop(name, {}))
+        if not row:
+            row = {
+                "source_name": name,
+                "last_started_at": None,
+                "last_finished_at": None,
+                "status": "missing",
+                "error": "No collection run recorded yet",
+                "fetched_count": 0,
+                "accepted_count": 0,
+                "coverage": {},
+            }
+        row["active"] = True
+        if calendar is not None:
+            row["calendar_url"] = calendar.url
+            row["calendar_parent_source"] = calendar.parent_source
+            row["calendar_discovered_from"] = calendar.discovered_from
+            row["calendar_discovered_at"] = calendar.discovered_at
+            row["calendar_last_attempt_at"] = calendar.last_attempt_at
+        result.append(row)
+    for row in by_name.values():
+        historical = dict(row)
+        historical.update(active=False, status="inactive", error=None)
+        result.append(historical)
+    return sorted(result, key=lambda row: (not bool(row["active"]), str(row["source_name"])))
+
+
+def _freshness_state(
+    row: dict[str, object] | None, cadence_hours: int, now: datetime
+) -> str:
+    if row is None:
+        return "missing"
+    if row.get("last_finished_at") is None:
+        return "running" if row.get("last_started_at") else "missing"
+    if row.get("status") != "ok":
+        return str(row["status"])
+    finished = row["last_finished_at"]
+    assert isinstance(finished, datetime)
+    finished = finished.replace(tzinfo=UTC) if finished.tzinfo is None else finished.astimezone(UTC)
+    return "fresh" if finished >= now - timedelta(hours=cadence_hours * 2) else "stale"
+
+
+def _discovery_coverage(
+    session: Session,
+    definitions,
+    health: list[dict[str, object]],
+    now: datetime,
+) -> dict[str, object]:
+    """Expose search and automatic-calendar coverage separately from liveness."""
+
+    by_name = {str(row["source_name"]): row for row in health}
+    searches = [
+        definition for definition in definitions
+        if definition.enabled and definition.adapter == "search"
+    ]
+    profiles: list[dict[str, object]] = []
+    for definition in searches:
+        row = by_name.get(definition.name)
+        coverage = row.get("coverage", {}) if row else {}
+        if not isinstance(coverage, dict):
+            coverage = {}
+        attempts = coverage.get("provider_attempts", [])
+        if not isinstance(attempts, list):
+            attempts = []
+        profiles.append(
+            {
+                "source_name": definition.name,
+                "state": _freshness_state(row, definition.cadence_hours, now),
+                "last_finished_at": row.get("last_finished_at") if row else None,
+                "query": coverage.get("search_query"),
+                "queries_total": 1 + len(definition.search_queries),
+                "backfill": backfill_progress(
+                    session, definition.name, [definition.query, *definition.search_queries]
+                ) if definition.query else {"completed": 0, "total": 0, "remaining": 0},
+                "query_cursor": coverage.get("next_cursor"),
+                "providers": [
+                    {
+                        key: item[key]
+                        for key in ("provider", "status", "status_code", "exception_type")
+                        if key in item
+                    }
+                    for item in attempts
+                    if isinstance(item, dict)
+                ],
+                "results_checked": coverage.get("detail_attempted", 0),
+                "results_failed": coverage.get("detail_failed", 0),
+            }
+        )
+    calendars = list_calendars(session)
+    ready_searches = sum(profile["state"] == "fresh" for profile in profiles)
+    calendar_profiles: list[dict[str, object]] = []
+    due_calendars = 0
+    for calendar in calendars:
+        last_attempt = calendar.last_attempt_at
+        if last_attempt is None:
+            due_calendars += 1
+        else:
+            last_attempt = (
+                last_attempt.replace(tzinfo=UTC)
+                if last_attempt.tzinfo is None
+                else last_attempt.astimezone(UTC)
+            )
+            if now - last_attempt >= timedelta(hours=6):
+                due_calendars += 1
+        row = by_name.get(calendar.source_name)
+        calendar_profiles.append(
+            {
+                "source_name": calendar.source_name,
+                "state": _freshness_state(row, 6, now),
+                "calendar_url": calendar.url,
+                "parent_source": calendar.parent_source,
+                "discovered_from": calendar.discovered_from,
+                "last_attempt_at": calendar.last_attempt_at,
+                "last_finished_at": row.get("last_finished_at") if row else None,
+                "error": row.get("error") if row else None,
+            }
+        )
+    fresh_calendars = sum(profile["state"] == "fresh" for profile in calendar_profiles)
+    queue = {
+        "tracked": len(calendars),
+        "limit": 25,
+        "due_now": due_calendars,
+        "due_next_cycle": min(3, due_calendars),
+        "deferred_by_budget": max(0, due_calendars - 3),
+        "attempted": sum(calendar.last_attempt_at is not None for calendar in calendars),
+    }
+    search_healthy = bool(profiles) and ready_searches == len(profiles)
+    calendar_healthy = all(profile["state"] == "fresh" for profile in calendar_profiles)
+    return {
+        "status": "ok" if search_healthy and calendar_healthy else "degraded",
+        "search_status": "ok" if search_healthy else "degraded",
+        "search_profiles_total": len(profiles),
+        "search_profiles_fresh": ready_searches,
+        "search_profiles": profiles,
+        "calendar_status": "ok" if calendar_healthy else "degraded",
+        "calendar_profiles_total": len(calendar_profiles),
+        "calendar_profiles_fresh": fresh_calendars,
+        "calendar_profiles_errors": sum(profile["state"] == "error" for profile in calendar_profiles),
+        "calendar_profiles_stale": sum(profile["state"] == "stale" for profile in calendar_profiles),
+        "calendar_profiles_missing": sum(profile["state"] == "missing" for profile in calendar_profiles),
+        "calendar_profiles": calendar_profiles,
+        "organizer_calendar_queue": queue,
+    }
+
+
 def create_app(
     *,
     database_url: str | None = None,
@@ -173,13 +331,15 @@ def create_app(
     def dashboard(request: Request):
         with session_factory() as session:
             sections = _sections(session, file_config.policy.dashboard_limit)
-            health = source_health(session)
+            health = _source_health_view(session, sources.sources)
+            coverage = _discovery_coverage(session, sources.sources, health, datetime.now(UTC))
         return templates.TemplateResponse(
             request,
             "dashboard.html",
             {
                 "sections": {name: [_event_payload(event) for event in events] for name, events in sections.items()},
                 "source_health": health,
+                "discovery_coverage": coverage,
             },
         )
 
@@ -219,7 +379,9 @@ def create_app(
     @app.get("/api/sources")
     def sources_api():
         with session_factory() as session:
-            return {"sources": source_health(session)}
+            health = _source_health_view(session, sources.sources)
+            coverage = _discovery_coverage(session, sources.sources, health, datetime.now(UTC))
+            return {"sources": health, "discovery_coverage": coverage}
 
     @app.get("/healthz")
     def healthz():
@@ -227,7 +389,8 @@ def create_app(
         try:
             with session_factory() as session:
                 session.exec(select(Event.id).limit(1)).first()
-                health = source_health(session)
+                health = _source_health_view(session, sources.sources)
+                discovery_coverage = _discovery_coverage(session, sources.sources, health, now)
         except Exception:
             # Never leak internal exception text/paths in a public health
             # response; a static per-component label is sufficient signal.
@@ -265,6 +428,7 @@ def create_app(
             "priority_sources_total": len(priority_sources),
             "priority_sources_required": required_priority,
             "priority_sources": priority_state,
+            "discovery_coverage": discovery_coverage,
         }
         return payload if healthy else JSONResponse(status_code=503, content=payload)
 

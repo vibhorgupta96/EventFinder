@@ -21,6 +21,7 @@ from eventfinder.domain import (
     event_facts_match,
     free_only_from_meetup_fee_settings,
     has_explicit_paid_price,
+    has_required_admission_charge,
     observation_facts,
 )
 from eventfinder.models import (
@@ -175,6 +176,9 @@ def revalidate_notification_policy(session: Session, config: FileConfig | None =
 
 def notification_allowed(session: Session, event: Event, change: EventChange,
                          now: datetime | None = None) -> bool:
+    if (event.registration_state == "sold_out"
+            or (change.change_type == "registration_state" and change.new_value == "sold_out")):
+        return False
     terminal = event.registration_state in TERMINAL_STATES and change.change_type in {
         "registration_state", "lifecycle"
     }
@@ -214,6 +218,77 @@ def _present(value: object, unknown: str | None = None) -> bool:
 
 def _candidate_trust_wins(event: Event, assessment: Assessment) -> bool:
     return TRUST_RANK.get(assessment.organizer_trust, 0) >= TRUST_RANK.get(event.organizer_trust, 0)
+
+
+def _corroborated_registration(candidate: EventCandidate) -> list[dict]:
+    """Return only observations created by the verified registration parser."""
+
+    return [
+        value
+        for fact in observation_facts(candidate.evidence.facts)
+        if fact.get("parser") == "registration_corroboration"
+        and isinstance(value := fact.get("registration_corroboration"), dict)
+    ]
+
+
+def _is_luma_https_url(value: str | None) -> bool:
+    try:
+        parsed = urlsplit(value or "")
+        return parsed.scheme == "https" and (parsed.hostname or "").casefold() == "luma.com"
+    except ValueError:
+        return False
+
+
+def _verified_registration_restrictions(
+    event: Event, candidate: EventCandidate
+) -> tuple[bool, str | None, str | None]:
+    """Trust only restrictive facts from this event's pre-existing registration URL.
+
+    The lower-trust cross-post cannot establish that URL: it must already be
+    stored, with matching event title and explicit aware start time, before
+    any of its registration evidence can restrict a higher-trust event.
+    """
+
+    if not event.registration_url or not event.starts_at or not candidate.starts_at:
+        return False, None, None
+    def normalized_title(value: str) -> str:
+        return re.sub(r"[^\w]+", "", value.casefold())
+    if not normalized_title(event.title) or normalized_title(event.title) != normalized_title(candidate.title):
+        return False, None, None
+    if _as_utc(event.starts_at) != _as_utc(candidate.starts_at):
+        return False, None, None
+    valid_states = {"waitlist", "closed", "sold_out", "postponed", "cancelled"}
+    for corroboration in _corroborated_registration(candidate):
+        url = corroboration.get("source_url")
+        if not isinstance(url, str) or url != event.registration_url or candidate.registration_url != url:
+            continue
+        try:
+            parsed = urlsplit(url)
+            if (
+                parsed.scheme != "https" or parsed.hostname != "luma.com" or parsed.port is not None
+                or parsed.query or parsed.fragment or not re.fullmatch(r"/[a-z0-9_-]{2,100}/?", parsed.path, re.I)
+            ):
+                continue
+            observed = datetime.fromisoformat(str(corroboration.get("starts_at", "")))
+        except (TypeError, ValueError):
+            continue
+        if observed.tzinfo is None or observed.utcoffset() is None or _as_utc(observed) != _as_utc(event.starts_at):
+            continue
+        title = corroboration.get("title")
+        if not isinstance(title, str) or normalized_title(title) != normalized_title(event.title):
+            continue
+        price = corroboration.get("admission_price")
+        description = corroboration.get("admission_description")
+        paid = admission_price_status(price) == "paid" or (
+            isinstance(description, str) and has_required_admission_charge(description)
+        )
+        restriction = corroboration.get("registration_restriction")
+        return (
+            paid,
+            price if isinstance(price, str) and paid else None,
+            restriction if isinstance(restriction, str) and restriction in valid_states else None,
+        )
+    return False, None, None
 
 
 def _meetup_survivor_rank(event: Event) -> tuple[bool, int, int, int]:
@@ -287,10 +362,25 @@ def _merge_registration_state(event: Event, candidate: EventCandidate, assessmen
     return False
 
 
-def _merge_candidate(event: Event, candidate: EventCandidate, assessment: Assessment,
-                     config: FileConfig | None = None) -> None:
+def _merge_candidate(
+    event: Event,
+    candidate: EventCandidate,
+    assessment: Assessment,
+    config: FileConfig | None = None,
+    *,
+    registration_restrictions: tuple[bool, str | None, str | None] = (False, None, None),
+) -> set[str]:
     previous_state = event.registration_state
     trusted_rejection = assessment.status != "rejected" or _candidate_trust_wins(event, assessment)
+    applied_restrictions: set[str] = set()
+    # A weaker cross-post cannot establish a previously missing trusted
+    # registration URL and then use it as authority on its next observation.
+    block_new_registration_url = (
+        event.id is not None
+        and not _candidate_trust_wins(event, assessment)
+        and not event.registration_url
+        and _is_luma_https_url(candidate.registration_url)
+    )
     # Meetup's empty fee setting is weak evidence; it never overrides stored paid facts.
     weak_free = (
         event.id is not None
@@ -307,6 +397,8 @@ def _merge_candidate(event: Event, candidate: EventCandidate, assessment: Assess
         ("registration_opened_at", candidate.registration_opened_at),
         ("first_observed_open_at", candidate.first_observed_open_at),
     ):
+        if field == "registration_url" and block_new_registration_url:
+            continue
         _merge_scalar(event, field, value, assessment)
     # Rejected weaker evidence cannot fill policy-sensitive gaps in an
     # accepted event while its lifecycle rejection is deliberately ignored.
@@ -319,6 +411,13 @@ def _merge_candidate(event: Event, candidate: EventCandidate, assessment: Assess
     _merge_scalar(event, "format", candidate.format.value, assessment, RegistrationState.UNKNOWN.value)
     _merge_scalar(event, "event_type", candidate.event_type.value, assessment, "unknown")
     registration_state_accepted = _merge_registration_state(event, candidate, assessment)
+    verified_paid, verified_price, verified_state = registration_restrictions
+    severity = {"unknown": 0, "open": 1, "waitlist": 2, "closed": 3,
+                "sold_out": 4, "postponed": 5, "cancelled": 6}
+    if verified_state and severity[verified_state] > severity.get(previous_state, 0):
+        event.registration_state = verified_state
+        registration_state_accepted = True
+        applied_restrictions.add("registration_state")
     if (
         event.id is not None
         and previous_state in {"unknown", "closed"}
@@ -329,6 +428,10 @@ def _merge_candidate(event: Event, candidate: EventCandidate, assessment: Assess
     candidate_price = _price_status(candidate)
     if trusted_rejection and not weak_free and candidate_price != "not_stated" and (event.price_status == "not_stated" or _candidate_trust_wins(event, assessment)):
         event.price_status = candidate_price
+    if verified_paid and event.price_status != "paid":
+        event.price_status = "paid"
+        event.price_text = verified_price or "Paid admission"
+        applied_restrictions.update({"price_text", "is_explicitly_paid"})
     event.speakers = sorted(set(event.speakers) | set(candidate.speakers))
     event.topics = sorted(set(event.topics) | set(candidate.topics))
     if assessment.concise_summary:
@@ -354,6 +457,11 @@ def _merge_candidate(event: Event, candidate: EventCandidate, assessment: Assess
             event.status == "eligible" and assessment.status == "needs_review"
         ):
             event.status = assessment.status
+    if event.status != "expired":
+        if "price_text" in applied_restrictions:
+            event.status, event.relevance_reason = "rejected", "Explicitly paid admission"
+        elif "registration_state" in applied_restrictions and event.registration_state in TERMINAL_STATES:
+            event.status, event.relevance_reason = "rejected", f"Registration is {event.registration_state}"
     event.last_seen_at = utcnow()
     event.updated_at = utcnow()
     event.normalized_key = normalized_event_key(event)
@@ -365,6 +473,7 @@ def _merge_candidate(event: Event, candidate: EventCandidate, assessment: Assess
     violation = notification_policy_violation(retained, config or get_file_config(), utcnow())
     if event.status == "eligible" and violation:
         event.status, event.relevance_reason = violation
+    return applied_restrictions
 
 
 def _new_event(candidate: EventCandidate, assessment: Assessment, config: FileConfig | None = None) -> Event:
@@ -377,7 +486,13 @@ def _new_event(candidate: EventCandidate, assessment: Assessment, config: FileCo
     return event
 
 
-def _refresh_provenance(session: Session, event: Event, candidate: EventCandidate, assessment: Assessment) -> None:
+def _refresh_provenance(
+    session: Session,
+    event: Event,
+    candidate: EventCandidate,
+    assessment: Assessment,
+    applied_restrictions: set[str] | None = None,
+) -> None:
     assert event.id is not None
     source = session.exec(select(EventSource).where(EventSource.event_id == event.id, EventSource.source_url == candidate.source_url)).first()
     evidence = {**candidate.evidence.facts, "organizer_trust": assessment.organizer_trust}
@@ -395,7 +510,12 @@ def _refresh_provenance(session: Session, event: Event, candidate: EventCandidat
             evidence["admission_statement"] = statement
         elif source and source.evidence.get("admission_statement"):
             evidence["admission_statement"] = source.evidence["admission_statement"]
-    if candidate.price_text and _candidate_trust_wins(event, assessment):
+    applied_restrictions = applied_restrictions or set()
+    if applied_restrictions:
+        evidence["applied_registration_restrictions"] = sorted(applied_restrictions)
+    if candidate.price_text and (
+        _candidate_trust_wins(event, assessment) or "price_text" in applied_restrictions
+    ):
         evidence["admission_price"] = candidate.price_text
     elif source and source.evidence.get("admission_price"):
         evidence["admission_price"] = source.evidence["admission_price"]
@@ -409,7 +529,7 @@ def _refresh_provenance(session: Session, event: Event, candidate: EventCandidat
                 ("is_explicitly_paid", True if candidate.is_explicitly_paid else None),
                 ("eligibility_text", candidate.eligibility_text),
             )
-            if _present(value)
+            if _present(value) and field not in applied_restrictions
         }
         if unmerged:
             evidence["unmerged_facts"] = unmerged
@@ -428,6 +548,7 @@ def upsert_candidate(session: Session, candidate: EventCandidate, assessment: As
     if event is None and assessment.status == "rejected":
         return None, [], False
     created = event is None
+    applied_restrictions: set[str] = set()
     if event is None:
         event = _new_event(candidate, assessment, config)
         session.add(event)
@@ -436,7 +557,14 @@ def upsert_candidate(session: Session, candidate: EventCandidate, assessment: As
         changes = [EventChange(event_id=event.id, change_type="new_event", new_value="qualified")]
     else:
         old_values = {field: getattr(event, field) for field in MATERIAL_FIELDS}
-        _merge_candidate(event, candidate, assessment, config)
+        restrictions = (
+            _verified_registration_restrictions(event, candidate)
+            if not _candidate_trust_wins(event, assessment)
+            else (False, None, None)
+        )
+        applied_restrictions = _merge_candidate(
+            event, candidate, assessment, config, registration_restrictions=restrictions
+        )
         session.add(event)
         session.flush()
         assert event.id is not None
@@ -451,7 +579,7 @@ def upsert_candidate(session: Session, candidate: EventCandidate, assessment: As
             changes.append(EventChange(
                 event_id=event.id, change_type=kind, old_value=old_value, new_value=new_value
             ))
-    _refresh_provenance(session, event, candidate, assessment)
+    _refresh_provenance(session, event, candidate, assessment, applied_restrictions)
     session.add_all(changes)
     session.commit()
     session.refresh(event)
@@ -482,9 +610,21 @@ def start_source_run(session: Session, source_name: str) -> SourceRun:
     return run
 
 
-def finish_source_run(session: Session, run: SourceRun, *, fetched_count: int = 0, accepted_count: int = 0, rejected_count: int = 0, error: str | None = None, status_code: int | None = None) -> None:
+def finish_source_run(
+    session: Session,
+    run: SourceRun,
+    *,
+    fetched_count: int = 0,
+    accepted_count: int = 0,
+    rejected_count: int = 0,
+    error: str | None = None,
+    status_code: int | None = None,
+    coverage: dict[str, object] | None = None,
+) -> None:
     run.finished_at, run.fetched_count, run.accepted_count, run.rejected_count = utcnow(), fetched_count, accepted_count, rejected_count
     run.error, run.status_code = error, status_code
+    if coverage is not None:
+        run.coverage = coverage
     session.add(run)
     session.commit()
 
@@ -539,7 +679,19 @@ def source_health(session: Session) -> list[dict[str, object]]:
     latest: dict[str, SourceRun] = {}
     for run in session.exec(select(SourceRun).order_by(SourceRun.started_at.desc())).all():
         latest.setdefault(run.source_name, run)
-    return [{"source_name": name, "last_started_at": run.started_at, "last_finished_at": run.finished_at, "status": "error" if run.error else "degraded" if run.fetched_count == 0 else "ok", "error": run.error or ("zero candidates" if run.fetched_count == 0 else None), "fetched_count": run.fetched_count, "accepted_count": run.accepted_count} for name, run in sorted(latest.items())]
+    return [
+        {
+            "source_name": name,
+            "last_started_at": run.started_at,
+            "last_finished_at": run.finished_at,
+            "status": "error" if run.error else "degraded" if run.fetched_count == 0 else "ok",
+            "error": run.error or ("zero candidates" if run.fetched_count == 0 else None),
+            "fetched_count": run.fetched_count,
+            "accepted_count": run.accepted_count,
+            "coverage": run.coverage or {},
+        }
+        for name, run in sorted(latest.items())
+    ]
 
 
 def pending_changes(session: Session, now: datetime | None = None) -> list[tuple[EventChange, Event]]:

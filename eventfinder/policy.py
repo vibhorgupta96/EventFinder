@@ -28,6 +28,10 @@ EXCLUDED_TERMS = (
     "career fair",
     "job fair",
 )
+# These labels often describe an attendee's role or a speaker's background,
+# rather than the event's subject. Apply them to event titles, not every line
+# of event-page prose; explicit founder networking formats remain excluded.
+PURPOSE_SENSITIVE_EXCLUSIONS = {"product management", "product meetup", "founder", "sales"}
 INELIGIBLE_TERMS = (
     "students only",
     "student-only",
@@ -128,13 +132,42 @@ def _topic_match(candidate: EventCandidate, config: FileConfig) -> bool:
 
 
 def _excluded(candidate: EventCandidate, config: FileConfig) -> bool:
-    text = " ".join(filter(None, [candidate.title, candidate.description or ""])).lower()
+    title = candidate.title.casefold()
+    description = (candidate.description or "").casefold()
+    text = " ".join(filter(None, [title, description]))
     terms = set(EXCLUDED_TERMS) | {term.lower() for term in config.topics.get("exclude", [])}
     # Networking at a technical talk is fine; its purpose must be social-only.
     terms -= {"networking mixer", "networking event"}
-    if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text) for term in terms):
+    strict_terms = terms - PURPOSE_SENSITIVE_EXCLUSIONS
+    if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text) for term in strict_terms):
         return True
-    title = candidate.title.casefold()
+    # Preserve clear event-purpose statements in descriptions. A role mention
+    # by itself is ambiguous, but these constructions name the event format.
+    business_event_purpose = (
+        r"\b(?:sales|product management)\s+(?:workshop|training|course|conference|"
+        r"seminar|meetup|bootcamp|networking event)\b|"
+        r"\bproduct\s+meetup\b"
+    )
+    if _has_affirmative_event_purpose(description, business_event_purpose):
+        return True
+    founder_event_purpose = (
+        r"\b(?:co[- ]?)?founders?\s+(?:networking|network|social)\s+"
+        r"(?:meetup|meet-up|event|mixer|roundtable|night|evening)\b|"
+        r"\b(?:founder|founders)\s+(?:meetup|meet-up|networking event|mixer|roundtable)\b"
+    )
+    if _has_affirmative_event_purpose(description, founder_event_purpose):
+        return True
+    # "Founder", "sales", and "product management" are broad enough to
+    # appear in a technical event's speaker bio or intended audience. Keep
+    # rejecting events whose title identifies one of those as the subject.
+    role_terms = terms & PURPOSE_SENSITIVE_EXCLUSIONS
+    for term in role_terms:
+        pattern = _purpose_term_pattern(term)
+        if not re.search(pattern, title):
+            continue
+        if term == "founder" and _technical_founder_audience_title(title):
+            continue
+        return True
     # The subject of the event matters; an incidental speaker credential does
     # not turn a substantive engineering talk into a certification promotion.
     if re.search(r"\b(?:certifications?|certification exams?|exam prep|exam preparation|"
@@ -152,6 +185,48 @@ def _excluded(candidate: EventCandidate, config: FileConfig) -> bool:
         r"hands-on (?:workshop|lab)|live coding|code (?:demo|walkthrough))\b", text
     )
     return bool((social or social_schema) and not substantive)
+
+
+def _has_affirmative_event_purpose(text: str, pattern: str) -> bool:
+    """Match explicit agenda clauses, not negations or speaker work history."""
+
+    clauses = re.split(r"(?<=[.!?])\s+|[;\n]", text)
+    for clause in clauses:
+        speaker_history = re.match(
+            r"\s*(?:our|the|a|featured|guest|keynote)?\s*speaker\b"
+            r".{0,60}\b(?:previously|formerly|used to|before)\b",
+            clause,
+        )
+        if speaker_history:
+            continue
+        for match in re.finditer(pattern, clause):
+            prefix = clause[:match.start()]
+            if re.search(r"\b(?:not|never|isn't|wasn't|is\s+not|was\s+not)\b[^.!?]{0,40}$", prefix):
+                continue
+            return True
+    return False
+
+
+def _purpose_term_pattern(term: str) -> str:
+    if term == "founder":
+        return r"(?<!\w)(?:co[- ]?)?founders?(?!\w)"
+    return rf"(?<!\w){re.escape(term)}(?!\w)"
+
+
+def _technical_founder_audience_title(title: str) -> bool:
+    """Allow technical build events aimed at founders, not founder socials."""
+
+    technical_build = re.search(r"\b(?:hackathons?|buildathons?|code jams?)\b", title)
+    founder_audience = re.search(
+        r"\b(?:for|by)\s+(?:startup\s+)?(?:co[- ]?)?founders?\b|"
+        r"\b(?:startup\s+)?(?:co[- ]?)?founders?\s+(?:and|who|building|shipping)\b",
+        title,
+    )
+    social_format = re.search(
+        r"\b(?:networking|mixer|social|breakfast|roundtable|fireside|pitch)\b",
+        title,
+    )
+    return bool(technical_build and founder_audience and not social_format)
 
 
 def _ineligible(candidate: EventCandidate) -> bool:

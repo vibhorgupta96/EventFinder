@@ -65,6 +65,32 @@ def _seed_format_changes(session, current_format: str, changes: list[tuple[str, 
     return rows
 
 
+def _seed_registration_changes(session, current_state: str, changes: list[tuple[str, str]]):
+    event = Event(
+        canonical_url="https://events.example.test/registration-flip",
+        normalized_key="registration-flip",
+        price_text="Free admission",
+        title="Bengaluru Systems Meetup",
+        starts_at=datetime.now(UTC) + timedelta(days=8),
+        registration_state=current_state,
+    )
+    session.add(event)
+    session.flush()
+    rows = [
+        EventChange(
+            event_id=event.id,
+            change_type="registration_state",
+            old_value=old_value,
+            new_value=new_value,
+            observed_at=datetime(2026, 9, 27, index, tzinfo=UTC),
+        )
+        for index, (old_value, new_value) in enumerate(changes)
+    ]
+    session.add_all(rows)
+    session.commit()
+    return rows
+
+
 def _seed_schedule_changes(session, starts_at, ends_at, changes):
     event = Event(
         canonical_url="https://events.example.test/schedule-flip",
@@ -293,6 +319,56 @@ async def test_reverted_format_does_not_hide_real_change(session):
     run = session.exec(select(DigestRun)).one()
     assert run.event_change_ids == [rows[2].id]
     assert all(row.digested_at is not None for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_reverted_registration_state_only_digest_is_silent(session):
+    rows = _seed_registration_changes(
+        session,
+        "waitlist",
+        [("waitlist", "open"), ("open", "waitlist")],
+    )
+    sender = Sender()
+    service = DigestService(lambda: session, sender)
+
+    assert (await service.send_daily_digest(now=datetime(2026, 9, 28, 3, tzinfo=UTC)))["status"] == "silent"
+    assert sender.bodies == []
+    assert all(row.digested_at is not None for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_reverted_registration_chain_keeps_unrelated_update(session):
+    rows = _seed_registration_changes(
+        session,
+        "waitlist",
+        [("waitlist", "open"), ("open", "waitlist")],
+    )
+    session.add(EventChange(
+        event_id=rows[0].event_id,
+        change_type="schedule",
+        old_value="2026-10-10T10:00:00+00:00",
+        new_value="2026-10-11T10:00:00+00:00",
+        observed_at=datetime(2026, 9, 27, 3, tzinfo=UTC),
+    ))
+    session.commit()
+    sender = Sender()
+    service = DigestService(lambda: session, sender)
+
+    assert (await service.send_daily_digest(now=datetime(2026, 9, 28, 3, tzinfo=UTC)))["status"] == "sent"
+    assert "Updated: schedule" in sender.bodies[0]
+    assert "Updated: registration state" not in sender.bodies[0]
+    assert all(row.digested_at is not None for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_lasting_registration_reopen_is_sent(session):
+    rows = _seed_registration_changes(session, "open", [("waitlist", "open")])
+    sender = Sender()
+    service = DigestService(lambda: session, sender)
+
+    assert (await service.send_daily_digest(now=datetime(2026, 9, 28, 3, tzinfo=UTC)))["status"] == "sent"
+    assert "Updated: registration state" in sender.bodies[0]
+    assert rows[0].digested_at is not None
 
 
 @pytest.mark.asyncio

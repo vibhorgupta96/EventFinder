@@ -9,6 +9,8 @@ sources:
     allowed_domains: [luma.com]
     detail_link_selectors: ["a.event-link[href^='/']"]
     max_detail_pages: 4
+    rotate_details: true
+    discover_calendars: true
     enabled: true
     priority: true
     cadence_hours: 3
@@ -33,6 +35,7 @@ sources:
     allowed_domains: [hasgeek.com]
     detail_link_selectors: ["ul.upcoming a.card--upcoming[href]"]
     max_detail_pages: 4
+    rotate_details: true
     enabled: true
     priority: true
     cadence_hours: 3
@@ -58,8 +61,61 @@ sources:
   - name: eventbrite_search
     adapter: search
     platform: eventbrite
-    query: site:eventbrite.com Bengaluru AI engineering meetup hackathon
+    search_detail_pages: 4
+    query: Eventbrite Bengaluru AI events
+    search_queries:
+      - Eventbrite Bangalore developer meetup
+      - Eventbrite Bengaluru hackathon
     allowed_domains: [eventbrite.com]
+    enabled: true
+    priority: false
+    cadence_hours: 6
+    rate_limit_seconds: 5
+  - name: luma_bengaluru_search
+    adapter: search
+    platform: luma
+    search_detail_pages: 4
+    query: Luma Bengaluru hackathon
+    search_queries:
+      - Luma Bangalore hackathon
+      - Luma Bengaluru buildathon
+      - Luma Bangalore AI workshop
+      - Luma Bengaluru developer meetup
+      - Luma Bangalore technology event
+      - Luma Bengaluru data engineering
+      - Luma Bangalore machine learning
+      - Luma Bengaluru Python
+    allowed_domains: [luma.com]
+    discover_calendars: true
+    enabled: true
+    priority: false
+    cadence_hours: 3
+    rate_limit_seconds: 5
+  - name: meetup_bengaluru_search
+    adapter: search
+    platform: meetup
+    search_detail_pages: 4
+    registration_detail_domains: [luma.com]
+    allowed_registration_domains: [meetup.com, luma.com]
+    query: Meetup Bengaluru AI hackathon
+    search_queries:
+      - Meetup Bangalore developer workshop
+      - Meetup Bengaluru Python engineering
+      - Meetup Bangalore machine learning event
+    allowed_domains: [meetup.com]
+    enabled: true
+    priority: false
+    cadence_hours: 6
+    rate_limit_seconds: 5
+  - name: hackathons_bengaluru_search
+    adapter: search
+    search_detail_pages: 4
+    query: Devfolio Bengaluru hackathon
+    search_queries:
+      - Unstop Bangalore hackathon
+      - Devfolio Bangalore AI hackathon
+      - Unstop Bengaluru coding challenge
+    allowed_domains: [devfolio.co, unstop.com]
     enabled: true
     priority: false
     cadence_hours: 6
@@ -72,6 +128,7 @@ sources:
     detail_link_selectors: ["div:has(> div > [role='heading']:-soup-contains('Upcoming events')) a[href*='/events/details/google-gdg-bangalore-presents-']"]
     detail_link_prefixes: [/events/details/google-gdg-bangalore-presents-]
     max_detail_pages: 4
+    rotate_details: true
     enabled: true
     priority: true
     cadence_hours: 3
@@ -144,6 +201,7 @@ sources:
     detail_link_selectors: ["a[href]"]
     detail_link_prefixes: [/c/bengaluru/]
     max_detail_pages: 4
+    rotate_details: true
     enabled: true
     priority: true
     cadence_hours: 6
@@ -156,6 +214,7 @@ sources:
     detail_link_selectors: ["a[href*='/e/']"]
     detail_link_prefixes: [https://globalai.community/e/]
     max_detail_pages: 4
+    rotate_details: true
     enabled: true
     priority: true
     cadence_hours: 6
@@ -174,6 +233,7 @@ sources:
       - "div:has(> div > div:-soup-contains-own('Upcoming Events')) a[href*='/cncf/group/52r68y4/event/']"
     detail_link_prefixes: [/cncf/group/52r68y4/event/]
     max_detail_pages: 4
+    rotate_details: true
     enabled: true
     priority: true
     cadence_hours: 6
@@ -186,6 +246,7 @@ sources:
     detail_link_selectors: ["div:has(> div > [role='heading']:-soup-contains('Upcoming events')) a[href*='/events/details/atlassian-bangalore-presents-']"]
     detail_link_prefixes: [/events/details/atlassian-bangalore-presents-]
     max_detail_pages: 4
+    rotate_details: true
     enabled: true
     priority: true
     cadence_hours: 6
@@ -199,6 +260,7 @@ sources:
     detail_link_selectors: ["div:has(> div > [role='heading']:-soup-contains('Upcoming events')) a[href*='/events/details/uipath-bengaluru-presents-']"]
     detail_link_prefixes: [/events/details/uipath-bengaluru-presents-]
     max_detail_pages: 3
+    rotate_details: true
     enabled: true
     priority: false
     cadence_hours: 12
@@ -211,6 +273,7 @@ sources:
     detail_link_selectors: ["div:has(> div > [role='heading']:-soup-contains('Upcoming events')) a[href*='/events/details/google-gdg-cloud-bengaluru-presents-']"]
     detail_link_prefixes: [/events/details/google-gdg-cloud-bengaluru-presents-]
     max_detail_pages: 3
+    rotate_details: true
     enabled: true
     priority: false
     cadence_hours: 12
@@ -223,6 +286,7 @@ sources:
     detail_link_selectors: ["div:has(> div > [role='heading']:-soup-contains('Upcoming events')) a[href*='/events/details/snowflake-bengaluru-presents-']"]
     detail_link_prefixes: [/events/details/snowflake-bengaluru-presents-]
     max_detail_pages: 3
+    rotate_details: true
     enabled: true
     priority: false
     cadence_hours: 12
@@ -235,6 +299,7 @@ sources:
     detail_link_selectors: ["div:has(> div > [role='heading']:-soup-contains('Upcoming events')) a[href*='/events/details/mulesoft-bangalore-presents-']"]
     detail_link_prefixes: [/events/details/mulesoft-bangalore-presents-]
     max_detail_pages: 3
+    rotate_details: true
     enabled: true
     priority: false
     cadence_hours: 12
@@ -247,6 +312,7 @@ sources:
     detail_link_selectors: ["div:has(> div > [role='heading']:-soup-contains('Upcoming events')) a[href*='/events/details/salesforce-salesforce-developer-group-bengaluru-india-presents-']"]
     detail_link_prefixes: [/events/details/salesforce-salesforce-developer-group-bengaluru-india-presents-]
     max_detail_pages: 3
+    rotate_details: true
     enabled: true
     priority: false
     cadence_hours: 12
@@ -339,6 +405,7 @@ sources:
     detail_link_selectors: ["a[href*='rsvp.withgoogle.com/']"]
     detail_link_prefixes: [https://rsvp.withgoogle.com/]
     max_detail_pages: 4
+    rotate_details: true
     # Google Search Central uses this official RSVP provider for its hosted
     # event details and displayed registration links.
     allowed_registration_domains: [developers.google.com, rsvp.withgoogle.com]
@@ -356,6 +423,7 @@ sources:
     detail_link_selectors: ["a[href*='rsvp.withgoogle.com/']"]
     detail_link_prefixes: [https://rsvp.withgoogle.com/]
     max_detail_pages: 4
+    rotate_details: true
     allowed_registration_domains: [developers.google.com, rsvp.withgoogle.com]
     enabled: true
     priority: false
@@ -403,6 +471,7 @@ sources:
     detail_link_selectors: ["a[href*='/resources/webinar/']"]
     detail_link_prefixes: [/resources/webinar/]
     max_detail_pages: 4
+    rotate_details: true
     enabled: true
     priority: false
     cadence_hours: 12

@@ -75,8 +75,7 @@ def test_reviewer_demo_ignores_environment_and_dotenv_credentials(tmp_path, monk
         assert not (tmp_path / "environment.sqlite3").exists()
 
 
-def test_reviewer_demo_serves_labeled_synthetic_rows_and_date_filters(tmp_path, monkeypatch):
-    monkeypatch.setattr("eventfinder.repository.utcnow", lambda: DEMO_NOW)
+def test_reviewer_demo_serves_labeled_synthetic_rows_and_date_filters():
     with temporary_demo(now=DEMO_NOW) as app:
         demo_root = app.state.demo_root
         database_path = app.state.demo_database_path

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -17,6 +18,15 @@ from eventfinder.telegram import (
     split_message,
 )
 from sqlmodel import select
+
+BASE = datetime(2026, 9, 23, 3, tzinfo=UTC)
+
+
+@pytest.fixture
+def candidate(candidate):
+    candidate.starts_at = BASE + timedelta(days=8)
+    candidate.evidence.observed_at = BASE
+    return candidate
 
 
 class Sender:
@@ -40,11 +50,12 @@ async def test_digest_is_silent_when_no_changes(session):
 
 def _seed_format_changes(session, current_format: str, changes: list[tuple[str, str, str]]):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/format-flip",
         normalized_key="format-flip",
         price_text="Free admission",
         title="Bengaluru Systems Meetup",
-        starts_at=datetime.now(UTC) + timedelta(days=8),
+        starts_at=BASE + timedelta(days=8),
         venue="Bengaluru Innovation Center",
         format=current_format,
     )
@@ -67,11 +78,12 @@ def _seed_format_changes(session, current_format: str, changes: list[tuple[str, 
 
 def _seed_registration_changes(session, current_state: str, changes: list[tuple[str, str]]):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/registration-flip",
         normalized_key="registration-flip",
         price_text="Free admission",
         title="Bengaluru Systems Meetup",
-        starts_at=datetime.now(UTC) + timedelta(days=8),
+        starts_at=BASE + timedelta(days=8),
         registration_state=current_state,
     )
     session.add(event)
@@ -93,6 +105,7 @@ def _seed_registration_changes(session, current_state: str, changes: list[tuple[
 
 def _seed_schedule_changes(session, starts_at, ends_at, changes):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/schedule-flip",
         normalized_key="schedule-flip",
         price_text="Free admission",
@@ -120,11 +133,12 @@ def _seed_schedule_changes(session, starts_at, ends_at, changes):
 
 def _seed_registration_url_changes(session, current_url, changes):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/registration-link",
         normalized_key="registration-link",
         price_text="Free admission",
         title="Bengaluru Systems Meetup",
-        starts_at=datetime.now(UTC) + timedelta(days=8),
+        starts_at=BASE + timedelta(days=8),
         registration_url=current_url,
     )
     session.add(event)
@@ -182,7 +196,7 @@ async def test_pending_tracking_change_keeps_first_and_functional_registration_l
 
 @pytest.mark.asyncio
 async def test_reverted_schedule_chain_is_silent_and_cleared(session):
-    start = datetime.now(UTC).replace(microsecond=0) + timedelta(days=8)
+    start = BASE + timedelta(days=8)
     alternate = start + timedelta(hours=1)
     _, rows = _seed_schedule_changes(
         session,
@@ -206,7 +220,7 @@ async def test_reverted_schedule_chain_is_silent_and_cleared(session):
 
 @pytest.mark.asyncio
 async def test_reverted_start_does_not_hide_lasting_end_change(session):
-    start = datetime.now(UTC).replace(microsecond=0) + timedelta(days=8)
+    start = BASE + timedelta(days=8)
     alternate = start + timedelta(hours=1)
     old_end = start + timedelta(hours=3)
     new_end = old_end + timedelta(hours=1)
@@ -233,7 +247,7 @@ async def test_reverted_start_does_not_hide_lasting_end_change(session):
 
 @pytest.mark.asyncio
 async def test_crossing_start_end_values_are_not_mistaken_for_reversion(session):
-    old_start = datetime.now(UTC).replace(microsecond=0) + timedelta(days=8)
+    old_start = BASE + timedelta(days=8)
     old_end = old_start + timedelta(hours=1)
     _, rows = _seed_schedule_changes(
         session,
@@ -254,7 +268,7 @@ async def test_crossing_start_end_values_are_not_mistaken_for_reversion(session)
 
 @pytest.mark.asyncio
 async def test_unfinished_schedule_delivery_keeps_saved_body_after_reversion(session):
-    old_start = datetime.now(UTC).replace(microsecond=0) + timedelta(days=8)
+    old_start = BASE + timedelta(days=8)
     new_start = old_start + timedelta(hours=1)
     event, rows = _seed_schedule_changes(
         session, new_start, None, [(old_start.isoformat(), new_start.isoformat())]
@@ -322,12 +336,9 @@ async def test_reverted_format_does_not_hide_real_change(session):
 
 
 @pytest.mark.asyncio
-async def test_reverted_registration_state_only_digest_is_silent(session):
-    rows = _seed_registration_changes(
-        session,
-        "waitlist",
-        [("waitlist", "open"), ("open", "waitlist")],
-    )
+@pytest.mark.parametrize("starting, middle", [("waitlist", "open"), ("open", "sold_out")])
+async def test_reverted_registration_state_only_digest_is_silent(session, starting, middle):
+    rows = _seed_registration_changes(session, starting, [(starting, middle), (middle, starting)])
     sender = Sender()
     service = DigestService(lambda: session, sender)
 
@@ -373,7 +384,7 @@ async def test_lasting_registration_reopen_is_sent(session):
 
 @pytest.mark.asyncio
 async def test_real_format_change_is_sent(session):
-    rows = _seed_format_changes(session, "online", [("format", "in_person", "online")])
+    rows = _seed_format_changes(session, "hybrid", [("format", "in_person", "hybrid")])
     sender = Sender()
     service = DigestService(lambda: session, sender)
 
@@ -385,8 +396,8 @@ async def test_real_format_change_is_sent(session):
 
 @pytest.mark.asyncio
 async def test_partial_delivery_retries_only_unsent_chunk(session, candidate, config, organizers):
-    assessment = await assess_candidate(candidate, config, organizers)
-    upsert_candidate(session, candidate, assessment)
+    assessment = await assess_candidate(candidate, config, organizers, now=BASE)
+    upsert_candidate(session, candidate, assessment, now=BASE)
     sender = Sender(fail_once=True)
     service = DigestService(lambda: session, sender)
     first = await service.send_daily_digest(now=datetime(2026, 9, 23, 3, tzinfo=UTC))
@@ -427,7 +438,7 @@ async def test_cross_midnight_resume_sends_only_failed_digest_chunks(session, ca
         item.title = f"AI engineering event {index} " + ("x" * 600)
         item.canonical_url = f"https://events.example.test/multi-{index}"
         item.source_url = item.canonical_url
-        upsert_candidate(session, item, await assess_candidate(item, config, organizers))
+        upsert_candidate(session, item, await assess_candidate(item, config, organizers, now=BASE), now=BASE)
 
     class FailSecondChunk:
         def __init__(self):
@@ -479,7 +490,7 @@ async def test_cross_midnight_resume_sends_only_failed_digest_chunks(session, ca
 
 @pytest.mark.asyncio
 async def test_digest_lock_serializes_concurrent_same_day_delivery(session, candidate, config, organizers):
-    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers))
+    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers, now=BASE), now=BASE)
     sender = Sender()
     service = DigestService(lambda: session, sender)
     results = await asyncio.gather(
@@ -496,7 +507,7 @@ async def test_exhausted_digest_is_observable_and_does_not_block_a_new_day(sessi
         async def send(self, _body: str) -> str:
             raise RuntimeError("Telegram unavailable")
 
-    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers))
+    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers, now=BASE), now=BASE)
     service = DigestService(lambda: session, AlwaysFail())
     assert (await service.send_daily_digest(now=datetime(2026, 9, 23, 3, tzinfo=UTC)))["status"] == "partial"
     assert (await service.send_daily_digest(now=datetime(2026, 9, 23, 3, 3, tzinfo=UTC)))["status"] == "partial"
@@ -507,7 +518,7 @@ async def test_exhausted_digest_is_observable_and_does_not_block_a_new_day(sessi
     changed.canonical_url = "https://events.example.test/new-day"
     changed.source_url = changed.canonical_url
     changed.title = "Bengaluru AI new day workshop"
-    upsert_candidate(session, changed, await assess_candidate(changed, config, organizers))
+    upsert_candidate(session, changed, await assess_candidate(changed, config, organizers, now=BASE), now=BASE)
     assert (await service.send_daily_digest(now=datetime(2026, 9, 24, 3, tzinfo=UTC)))["status"] == "partial"
     assert len(list(session.exec(select(DigestRun)))) == 2
 
@@ -520,7 +531,7 @@ async def test_failed_run_does_not_drop_changes(session, candidate, config, orga
         async def send(self, _body: str) -> str:
             raise RuntimeError("Telegram unavailable")
 
-    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers))
+    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers, now=BASE), now=BASE)
     service = DigestService(lambda: session, AlwaysFail())
     assert (await service.send_daily_digest(now=datetime(2026, 9, 23, 3, tzinfo=UTC)))["status"] == "partial"
     assert (await service.send_daily_digest(now=datetime(2026, 9, 23, 3, 3, tzinfo=UTC)))["status"] == "partial"
@@ -549,9 +560,9 @@ async def test_telegram_send_never_leaks_bot_token(session, candidate, config, o
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert token in str(request.url)
-        return httpx.Response(400, json={"ok": False, "description": "Bad Request: chat not found"})
+        return httpx.Response(400, json={"ok": False, "description": f"chat-id {token} not found"})
 
-    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers))
+    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers, now=BASE), now=BASE)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         sender = TelegramHTTPClient(token, "chat-id", client)
 
@@ -559,8 +570,9 @@ async def test_telegram_send_never_leaks_bot_token(session, candidate, config, o
             await sender.send("hello")
         message = str(exc_info.value)
         assert token not in message
+        assert "chat-id" not in message
         assert "400" in message
-        assert "chat not found" in message
+        assert "chat not found" not in message
 
         service = DigestService(lambda: session, sender)
         result = await service.send_daily_digest(now=datetime(2026, 9, 23, 3, tzinfo=UTC))
@@ -569,6 +581,7 @@ async def test_telegram_send_never_leaks_bot_token(session, candidate, config, o
     delivery = session.exec(select(DigestDelivery)).one()
     assert delivery.error is not None
     assert token not in delivery.error
+    assert "chat-id" not in delivery.error
     assert "400" in delivery.error
 
 
@@ -582,6 +595,7 @@ def test_split_message_hard_slices_newline_less_over_long_block():
 
 def test_format_event_truncates_overlong_fields():
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/overlong",
         normalized_key="overlong",
         title="T" * 500,
@@ -602,6 +616,7 @@ def _seed_long_digest_events(session, count: int = 8):
     rows = []
     for index in range(count):
         event = Event(
+        city="Bengaluru",
             canonical_url=f"https://events.example.test/long-{index}",
             normalized_key=f"long-{index}",
             title=f"Long event {index} " + "T" * 300,
@@ -609,7 +624,7 @@ def _seed_long_digest_events(session, count: int = 8):
             price_status="free",
             price_text="Free admission; " + "P" * 104,
             registration_url=f"https://events.example.test/register/{index}?ticket=" + "X" * 550,
-            starts_at=datetime.now(UTC) + timedelta(days=8),
+            starts_at=BASE + timedelta(days=8),
         )
         session.add(event)
         session.flush()
@@ -668,11 +683,12 @@ async def test_exhausted_three_chunk_digest_carries_only_unsent_bodies(session):
 @pytest.mark.asyncio
 async def test_event_change_spanning_chunks_clears_only_after_final_chunk(session):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/spanning",
         normalized_key="spanning",
         price_text="Free admission",
         title="Spanning event",
-        starts_at=datetime.now(UTC) + timedelta(days=8),
+        starts_at=BASE + timedelta(days=8),
         registration_url="https://events.example.test/register?ticket=" + "X" * 8500,
     )
     session.add(event)
@@ -713,11 +729,12 @@ async def test_event_change_spanning_chunks_clears_only_after_final_chunk(sessio
 @pytest.mark.asyncio
 async def test_legacy_failed_chunks_carry_frozen_unsent_body_across_failed_days(session):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/legacy",
         normalized_key="legacy",
         price_text="Free admission",
         title="Old title",
-        starts_at=datetime.now(UTC) + timedelta(days=8),
+        starts_at=BASE + timedelta(days=8),
     )
     session.add(event)
     session.flush()
@@ -740,11 +757,12 @@ async def test_legacy_failed_chunks_carry_frozen_unsent_body_across_failed_days(
     event.title = "Changed title"
     session.add(event)
     fresh_event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/fresh-after-legacy",
         normalized_key="fresh-after-legacy",
         price_text="Free admission",
         title="Fresh event",
-        starts_at=datetime.now(UTC) + timedelta(days=8),
+        starts_at=BASE + timedelta(days=8),
     )
     session.add(fresh_event)
     session.flush()
@@ -792,6 +810,7 @@ async def test_legacy_failed_chunks_carry_frozen_unsent_body_across_failed_days(
 @pytest.mark.parametrize("state", ["cancelled", "postponed", "sold_out", "closed"])
 def test_digest_displays_current_terminal_registration_state(state):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/terminal",
         normalized_key="terminal",
         title="Terminal event",
@@ -803,11 +822,12 @@ def test_digest_displays_current_terminal_registration_state(state):
 @pytest.mark.asyncio
 async def test_cancelled_event_digest_states_cancellation_explicitly(session):
     event = Event(
+        city="Bengaluru",
         canonical_url="https://events.example.test/cancelled",
         normalized_key="cancelled",
         price_text="Free admission",
         title="Cancelled event",
-        starts_at=datetime.now(UTC) + timedelta(days=8),
+        starts_at=BASE + timedelta(days=8),
         registration_state="cancelled",
         status="ineligible",
     )
@@ -846,3 +866,203 @@ def test_digest_chunk_mapping_preserves_existing_split_text(session):
         _format_event(event, changes) for event, changes in grouped
     )
     assert [body for body, _ in _digest_chunks(grouped)] == split_message(text)
+
+
+@pytest.mark.asyncio
+async def test_uncertain_chunks_are_not_retried_or_rebuilt(session, candidate, config, organizers):
+    now = datetime.now(UTC)
+    changes = []
+    for index in range(3):
+        item = candidate.model_copy(deep=True)
+        item.title = f"Bengaluru AI workshop {index}"
+        item.canonical_url = f"https://events.example.test/uncertain-{index}"
+        item.source_url = item.canonical_url
+        item.starts_at = now + timedelta(days=8)
+        _, rows, _ = upsert_candidate(session, item, await assess_candidate(item, config, organizers, now=now), now=now)
+        changes.append(rows[0])
+    run = DigestRun(digest_date=now.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat(), event_change_ids=[c.id for c in changes])
+    session.add(run)
+    session.flush()
+    session.add_all([DigestDelivery(digest_run_id=run.id, chunk_index=i, body=f"body {i}", event_change_ids=[c.id]) for i, c in enumerate(changes[:2])])
+    session.commit()
+
+    class MixedSender:
+        def __init__(self):
+            self.calls = []
+
+        async def send(self, body):
+            self.calls.append(body)
+            if body == "body 0":
+                raise httpx.ReadTimeout("reply lost")
+            if body == "body 1" and self.calls.count(body) == 1:
+                raise RuntimeError("definite rejection")
+            return "123"
+
+    sender = MixedSender()
+    service = DigestService(lambda: session, sender)
+    assert (await service.send_daily_digest(now=now))["status"] == "partial"
+    assert (await service.send_daily_digest(now=now + timedelta(minutes=3)))["status"] == "unknown"
+    assert sender.calls == ["body 0", "body 1", "body 1"]
+    assert changes[0].digested_at is None
+    assert session.get(EventChange, changes[1].id).digested_at is not None
+    assert (await service.send_daily_digest(now=now + timedelta(days=1)))["status"] == "sent"
+    assert sender.calls.count("body 0") == 1
+    assert changes[0].digested_at is None
+    assert session.get(EventChange, changes[2].id).digested_at is not None
+
+
+@pytest.mark.asyncio
+async def test_malformed_success_and_inflight_restart_are_unknown(session, candidate, config, organizers):
+    now = datetime.now(UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, text="not json"))) as client:
+        sender = TelegramHTTPClient("secret", "private-chat", client)
+        from eventfinder.telegram import UnknownDeliveryError, uncertain_deliveries
+        with pytest.raises(UnknownDeliveryError):
+            await sender.send("body")
+
+        item = candidate.model_copy(deep=True)
+        item.starts_at = now + timedelta(days=8)
+        _, changes, _ = upsert_candidate(session, item, await assess_candidate(item, config, organizers, now=now), now=now)
+        run = DigestRun(digest_date=now.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat(), event_change_ids=[changes[0].id])
+        session.add(run)
+        session.flush()
+        session.add(DigestDelivery(digest_run_id=run.id, chunk_index=0, body="private body", event_change_ids=[changes[0].id], outcome="in_flight", attempt_started_at=now, attempt_count=1))
+        session.commit()
+        assert (await DigestService(lambda: session, sender).send_daily_digest(now=now))["status"] == "unknown"
+        diagnostic = uncertain_deliveries(session)
+        assert len(diagnostic) == 1
+        assert "secret" not in str(diagnostic) and "private-chat" not in str(diagnostic)
+        assert changes[0].digested_at is None
+
+
+@pytest.mark.asyncio
+async def test_silent_decision_prevents_noon_catchup(session, candidate, config, organizers):
+    now = datetime.now(UTC).astimezone(ZoneInfo("Asia/Kolkata")).replace(hour=9, minute=0, second=0, microsecond=0).astimezone(UTC)
+    sender = Sender()
+    service = DigestService(lambda: session, sender)
+    assert (await service.resume_or_catch_up(now=now))["status"] == "silent"
+    item = candidate.model_copy(deep=True)
+    item.starts_at = now + timedelta(days=8)
+    upsert_candidate(session, item, await assess_candidate(item, config, organizers, now=now), now=now)
+    assert (await service.resume_or_catch_up(now=now + timedelta(hours=3)))["status"] == "silent"
+    assert not sender.bodies
+    assert (await service.resume_or_catch_up(now=now + timedelta(days=1)))["status"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_operator_reconciliation_and_first_start_catchup(session, candidate, config, organizers):
+    from eventfinder.telegram import reconcile_uncertain_delivery
+
+    now = BASE + timedelta(hours=1)
+    upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers, now=now), now=now)
+    calls = []
+
+    def malformed(_request):
+        calls.append("accepted")
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(malformed)) as client:
+        service = DigestService(lambda: session, TelegramHTTPClient("token", "chat", client))
+        assert (await service.resume_or_catch_up(now=now))["status"] == "unknown"
+        delivery = session.exec(select(DigestDelivery)).one()
+        assert delivery.outcome == "unknown"
+        assert (await service.resume_or_catch_up(now=now + timedelta(minutes=15)))["status"] == "unknown"
+        assert calls == ["accepted"]
+        reconcile_uncertain_delivery(session, delivery.id, confirmed=True, now=now)
+        assert (await service.resume_or_catch_up(now=now + timedelta(minutes=16)))["status"] == "sent"
+        assert session.exec(select(EventChange)).one().digested_at is not None
+        assert calls == ["accepted"]
+
+
+@pytest.mark.asyncio
+async def test_catchup_timezone_boundary_and_unconfigured_sender(session):
+    service = DigestService(lambda: session, Sender())
+    midnight_ist = datetime(2026, 9, 23, 18, 30, tzinfo=UTC)
+    assert (await service.resume_or_catch_up(now=midnight_ist))["status"] == "not_due"
+    assert (await service.resume_or_catch_up(now=midnight_ist + timedelta(hours=9)))["status"] == "silent"
+    assert session.exec(select(DigestRun)).one().digest_date == "2026-09-24"
+    session.delete(session.exec(select(DigestRun)).one())
+    session.commit()
+    assert (await DigestService(lambda: session, None).resume_or_catch_up(now=midnight_ist + timedelta(hours=9)))["status"] == "not_configured"
+    assert session.exec(select(DigestRun)).first() is None
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_of_exhausted_uncertain_attempt_allows_retry(session, candidate, config, organizers):
+    from eventfinder.telegram import MAX_DELIVERY_ATTEMPTS, reconcile_uncertain_delivery
+
+    now = BASE + timedelta(hours=1)
+    _, changes, _ = upsert_candidate(
+        session, candidate, await assess_candidate(candidate, config, organizers, now=now), now=now
+    )
+    run = DigestRun(digest_date="2026-09-23", status="unknown", event_change_ids=[changes[0].id])
+    session.add(run)
+    session.flush()
+    delivery = DigestDelivery(digest_run_id=run.id, chunk_index=0, body="saved", event_change_ids=[changes[0].id],
+                              outcome="unknown", attempt_count=MAX_DELIVERY_ATTEMPTS, attempt_started_at=now)
+    session.add(delivery)
+    session.commit()
+    reconcile_uncertain_delivery(session, delivery.id, confirmed=False, now=now)
+    sender = Sender()
+    assert (await DigestService(lambda: session, sender).send_daily_digest(now=now))["status"] == "sent"
+    assert sender.bodies == ["saved"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_id", [None, True, False, 0, -1, "123", {}, []])
+async def test_malformed_telegram_message_id_is_uncertain(message_id):
+    from eventfinder.telegram import UnknownDeliveryError
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(200, json={"ok": True, "result": {"message_id": message_id}})
+    )) as client:
+        with pytest.raises(UnknownDeliveryError):
+            await TelegramHTTPClient("token", "chat", client).send("body")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_failed_carry_rebuilds_nonuncertain_overlap_once(session, candidate, config, organizers, confirmed):
+    from eventfinder.telegram import reconcile_uncertain_delivery
+
+    now = BASE + timedelta(hours=1)
+    changes = []
+    for index in range(3):
+        item = candidate.model_copy(deep=True)
+        item.title = f"Bengaluru AI overlap workshop {index}"
+        item.canonical_url = f"https://events.example.test/overlap-{index}"
+        item.source_url = item.canonical_url
+        _, rows, _ = upsert_candidate(
+            session, item, await assess_candidate(item, config, organizers, now=now), now=now
+        )
+        changes.append(rows[0])
+    prior = DigestRun(digest_date="2026-09-23", status="failed", event_change_ids=[c.id for c in changes])
+    session.add(prior)
+    session.flush()
+    session.add_all([
+        DigestDelivery(digest_run_id=prior.id, chunk_index=0, body="UNKNOWN X", event_change_ids=[changes[0].id],
+                       outcome="unknown", attempt_count=1, attempt_started_at=now),
+        DigestDelivery(digest_run_id=prior.id, chunk_index=1, body="MIXED X AND Y",
+                       event_change_ids=[changes[0].id, changes[1].id], outcome="failed", attempt_count=3),
+        DigestDelivery(digest_run_id=prior.id, chunk_index=2, body="ONLY Z", event_change_ids=[changes[2].id],
+                       outcome="failed", attempt_count=3),
+    ])
+    session.commit()
+    sender = Sender()
+    service = DigestService(lambda: session, sender)
+    assert (await service.send_daily_digest(now=now + timedelta(days=1)))["status"] == "sent"
+    assert sender.bodies.count("ONLY Z") == 1
+    assert not any(body in sender.bodies for body in ("UNKNOWN X", "MIXED X AND Y"))
+    assert sum("overlap workshop 1" in body for body in sender.bodies) == 1
+    assert session.get(EventChange, changes[0].id).digested_at is None
+    assert session.get(EventChange, changes[1].id).digested_at is not None
+    assert session.get(EventChange, changes[2].id).digested_at is not None
+    assert (await service.send_daily_digest(now=now + timedelta(days=2)))["status"] == "silent"
+    assert sender.bodies.count("ONLY Z") == 1
+    assert sum("overlap workshop 1" in body for body in sender.bodies) == 1
+    unknown = session.exec(select(DigestDelivery).where(DigestDelivery.outcome == "unknown")).one()
+    reconcile_uncertain_delivery(session, unknown.id, confirmed=confirmed, now=now + timedelta(days=2))
+    assert (await service.send_daily_digest(now=now + timedelta(days=2, minutes=1)))["status"] == "sent"
+    assert sender.bodies.count("ONLY Z") == 1
+    assert "MIXED X AND Y" not in sender.bodies
+    assert sum("overlap workshop 1" in body for body in sender.bodies) == 1

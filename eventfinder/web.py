@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from math import ceil
@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -31,13 +32,13 @@ from eventfinder.config import (
     get_sources_registry,
 )
 from eventfinder.db import make_engine
-from eventfinder.discovery_store import backfill_progress, list_calendars
-from eventfinder.models import DiscoveredCalendar, Event
+from eventfinder.discovery_store import list_calendars
+from eventfinder.models import DiscoveredCalendar, Event, utcnow
 from eventfinder.repository import list_events, source_health
 from eventfinder.scheduler import EventFinderScheduler
-from eventfinder.service import DiscoveryService
-from eventfinder.telegram import make_digest_service
-from eventfinder.urls import make_public_fetch_client, safe_outbound_url
+from eventfinder.service import DiscoveryService, backfill_progress_for_definitions
+from eventfinder.telegram import make_digest_service, uncertain_deliveries
+from eventfinder.urls import make_public_fetch_client, safe_outbound_url, same_event_destination
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(PACKAGE_DIR / "templates"))
@@ -72,11 +73,14 @@ def _ist_display(value: datetime | None) -> str | None:
 
 
 def _event_payload(event: Event) -> dict[str, object]:
+    official_url = safe_outbound_url(event.canonical_url)
+    registration_url = safe_outbound_url(event.registration_url)
+    distinct_registration = registration_url and not same_event_destination(official_url, registration_url)
     return {
         "id": event.id,
         "title": event.title,
         "organizer": event.organizer,
-        "summary": event.concise_summary or event.description,
+        "summary": event.description,
         "starts_at": event.starts_at,
         "starts_at_ist": _ist_display(event.starts_at),
         "ends_at": event.ends_at,
@@ -85,7 +89,9 @@ def _event_payload(event: Event) -> dict[str, object]:
         "format": event.format,
         "event_type": event.event_type,
         "registration_state": event.registration_state,
-        "registration_url": safe_outbound_url(event.registration_url),
+        "registration_url": registration_url,
+        "action_url": registration_url if distinct_registration else official_url,
+        "action_label": "View registration" if distinct_registration else "View event page",
         "registration_deadline": event.registration_deadline,
         "registration_deadline_ist": _ist_display(event.registration_deadline),
         "price_text": event.price_text,
@@ -95,24 +101,23 @@ def _event_payload(event: Event) -> dict[str, object]:
         "speakers": event.speakers,
         "topics": event.topics,
         "source_urls": [url for value in event.source_urls if (url := safe_outbound_url(value))],
-        "official_url": safe_outbound_url(event.canonical_url),
+        "official_url": official_url,
         "score": event.score,
         "status": event.status,
         "relevance_reason": event.relevance_reason,
     }
 
 
-def _sections(session: Session, limit: int) -> dict[str, list[Event]]:
-    now = datetime.now(UTC)
+def _sections(session: Session, limit: int, opened_days: int, now: datetime) -> dict[str, list[Event]]:
     return {
-        "Upcoming": list_events(session, limit=limit),
-        "Registration opened": list_events(session, opened_after=now - timedelta(days=7), limit=limit),
-        "Online": list_events(session, event_format="online", limit=limit),
-        "Bengaluru": list_events(session, bengaluru_only=True, limit=limit),
+        "Upcoming": list_events(session, limit=limit, now=now),
+        "Registration opened": list_events(session, opened_after=now - timedelta(days=opened_days), opened_before=now, limit=limit, now=now),
+        "Online": list_events(session, event_format="online", limit=limit, now=now),
+        "Bengaluru": list_events(session, bengaluru_only=True, limit=limit, now=now),
         "Hackathons": list_events(
-            session, event_types=["hackathon", "buildathon", "competition"], limit=limit
+            session, event_types=["hackathon", "buildathon", "competition"], limit=limit, now=now
         ),
-        "Needs review": list_events(session, status="needs_review", limit=limit),
+        "Needs review": list_events(session, status="needs_review", limit=limit, now=now),
     }
 
 
@@ -134,6 +139,7 @@ def _source_health_view(session: Session, definitions) -> list[dict[str, object]
                 "source_name": name,
                 "last_started_at": None,
                 "last_finished_at": None,
+                "last_success_at": None,
                 "status": "missing",
                 "error": "No collection run recorded yet",
                 "fetched_count": 0,
@@ -155,19 +161,24 @@ def _source_health_view(session: Session, definitions) -> list[dict[str, object]
     return sorted(result, key=lambda row: (not bool(row["active"]), str(row["source_name"])))
 
 
-def _freshness_state(
-    row: dict[str, object] | None, cadence_hours: int, now: datetime
-) -> str:
+def _attempt_state(row: dict[str, object] | None, cadence_hours: int, now: datetime) -> str:
     if row is None:
         return "missing"
-    if row.get("last_finished_at") is None:
-        return "running" if row.get("last_started_at") else "missing"
-    if row.get("status") != "ok":
-        return str(row["status"])
-    finished = row["last_finished_at"]
-    assert isinstance(finished, datetime)
-    finished = finished.replace(tzinfo=UTC) if finished.tzinfo is None else finished.astimezone(UTC)
-    return "fresh" if finished >= now - timedelta(hours=cadence_hours * 2) else "stale"
+    status = str(row["status"])
+    started = row.get("last_started_at")
+    if status == "running" and isinstance(started, datetime):
+        started = started.replace(tzinfo=UTC) if started.tzinfo is None else started.astimezone(UTC)
+        if started < now - timedelta(hours=cadence_hours * 2):
+            return "interrupted"
+    return status
+
+
+def _freshness_state(row: dict[str, object] | None, cadence_hours: int, now: datetime) -> str:
+    finished = row.get("last_success_at") if row else None
+    if isinstance(finished, datetime):
+        finished = finished.replace(tzinfo=UTC) if finished.tzinfo is None else finished.astimezone(UTC)
+        return "fresh" if finished >= now - timedelta(hours=cadence_hours * 2) else "stale"
+    return _attempt_state(row, cadence_hours, now)
 
 
 def _discovery_coverage(
@@ -183,6 +194,7 @@ def _discovery_coverage(
         definition for definition in definitions
         if definition.enabled and definition.adapter == "search"
     ]
+    backfills = backfill_progress_for_definitions(session, searches)
     profiles: list[dict[str, object]] = []
     for definition in searches:
         row = by_name.get(definition.name)
@@ -199,9 +211,7 @@ def _discovery_coverage(
                 "last_finished_at": row.get("last_finished_at") if row else None,
                 "query": coverage.get("search_query"),
                 "queries_total": 1 + len(definition.search_queries),
-                "backfill": backfill_progress(
-                    session, definition.name, [definition.query, *definition.search_queries]
-                ) if definition.query else {"completed": 0, "total": 0, "remaining": 0},
+                "backfill": backfills[definition.name] if definition.query else {"completed": 0, "total": 0, "remaining": 0},
                 "query_cursor": coverage.get("next_cursor"),
                 "providers": [
                     {
@@ -285,6 +295,7 @@ def create_app(
     organizers_registry: OrganizersRegistry | None = None,
     demo_label: str | None = None,
     close_injected_clients: bool = False,
+    clock: Callable[[], datetime] = utcnow,
 ) -> FastAPI:
     settings = settings if settings is not None else get_settings()
     file_config = file_config if file_config is not None else get_file_config()
@@ -304,7 +315,8 @@ def create_app(
 
     classifier = make_classifier(settings, file_config.ai, http_client)
     discovery = DiscoveryService(session_factory, file_config, sources, organizers, discovery_client, classifier)
-    digest = make_digest_service(settings, session_factory, http_client, file_config.ranking.digest_limit)
+    digest = make_digest_service(settings, session_factory, http_client, file_config.ranking.digest_limit,
+                                 config=file_config, organizers=organizers)
     scheduler = EventFinderScheduler(discovery, digest, file_config.scheduler)
 
     @asynccontextmanager
@@ -345,14 +357,17 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     def dashboard(request: Request):
         with session_factory() as session:
-            sections = _sections(session, file_config.policy.dashboard_limit)
+            now = clock()
+            sections = _sections(session, file_config.policy.dashboard_limit,
+                                 file_config.policy.registration_opened_days, now)
             health = _source_health_view(session, sources.sources)
-            coverage = _discovery_coverage(session, sources.sources, health, datetime.now(UTC))
+            coverage = _discovery_coverage(session, sources.sources, health, now)
         return templates.TemplateResponse(
             request,
             "dashboard.html",
             {
-                "sections": {name: [_event_payload(event) for event in events] for name, events in sections.items()},
+                "section_limit": file_config.policy.dashboard_limit,
+                "sections": jsonable_encoder({name: [_event_payload(event) for event in events] for name, events in sections.items()}),
                 "source_health": health,
                 "discovery_coverage": coverage,
                 "demo_label": demo_label,
@@ -371,37 +386,53 @@ def create_app(
         start_after: str | None = None,
         start_before: str | None = None,
         status: str | None = Query(default=None, pattern="^(eligible|needs_review)$"),
+        offset: int = Query(default=0, ge=0),
+        section: str | None = Query(default=None, pattern="^(upcoming|opened|online|bengaluru|hackathons|review)$"),
     ):
         after, _ = _date_bound(start_after)
         before, before_exclusive = _date_bound(start_before, end_of_day=True)
+        now = clock()
         with session_factory() as session:
             events = list_events(
                 session,
                 text=text,
                 topic=topic,
                 event_type=event_type,
+                event_types=["hackathon", "buildathon", "competition"] if section == "hackathons" else None,
+                bengaluru_only=section == "bengaluru",
+                opened_after=now - timedelta(days=file_config.policy.registration_opened_days) if section == "opened" else None,
+                opened_before=now if section == "opened" else None,
                 organizer=organizer,
-                event_format=format,
+                event_format="online" if section == "online" else format,
                 registration_state=registration_state,
                 source=source,
                 start_after=after,
                 start_before=before,
                 start_before_exclusive=before_exclusive,
-                status=status,
-                limit=file_config.policy.dashboard_limit,
+                status="needs_review" if section == "review" else status,
+                limit=file_config.policy.dashboard_limit + 1,
+                offset=offset,
+                now=now,
             )
-        return {"events": [_event_payload(event) for event in events]}
+        page_size = file_config.policy.dashboard_limit
+        return {"events": [_event_payload(event) for event in events[:page_size]],
+                "next_offset": offset + page_size if len(events) > page_size else None}
 
     @app.get("/api/sources")
     def sources_api():
         with session_factory() as session:
             health = _source_health_view(session, sources.sources)
-            coverage = _discovery_coverage(session, sources.sources, health, datetime.now(UTC))
+            coverage = _discovery_coverage(session, sources.sources, health, clock())
             return {"sources": health, "discovery_coverage": coverage}
+
+    @app.get("/api/delivery-uncertain")
+    def delivery_uncertain_api():
+        with session_factory() as session:
+            return {"deliveries": uncertain_deliveries(session)}
 
     @app.get("/healthz")
     def healthz():
-        now = datetime.now(UTC)
+        now = clock()
         try:
             with session_factory() as session:
                 session.exec(select(Event.id).limit(1)).first()
@@ -420,21 +451,18 @@ def create_app(
         priority_state = []
         for source in priority_sources:
             item = by_name.get(source.name)
-            finished_at = item["last_finished_at"] if item else None
-            if finished_at:
-                finished_at = finished_at.replace(tzinfo=UTC) if finished_at.tzinfo is None else finished_at.astimezone(UTC)
-            state = "missing" if item is None else item["status"]
-            if item and item["status"] == "ok":
-                state = "fresh" if finished_at and finished_at >= now - timedelta(hours=source.cadence_hours * 2) else "stale"
             priority_state.append({
                 "source_name": source.name,
-                "state": state,
+                "state": _freshness_state(item, source.cadence_hours, now),
+                "attempt_state": _attempt_state(item, source.cadence_hours, now),
+                "error": item["error"] if item else None,
                 "cadence_hours": source.cadence_hours,
                 "freshness_hours": source.cadence_hours * 2,
-                "last_finished_at": finished_at.isoformat() if finished_at else None,
+                "last_finished_at": item["last_finished_at"] if item else None,
+                "last_success_at": item["last_success_at"] if item else None,
             })
         fresh_priority = sum(item["state"] == "fresh" for item in priority_state)
-        required_priority = max(1, ceil(len(priority_sources) / 2))
+        required_priority = ceil(len(priority_sources) / 2)
         healthy = scheduler.running and fresh_priority >= required_priority
         payload = {
             "status": "ok" if healthy else "degraded",
@@ -446,6 +474,6 @@ def create_app(
             "priority_sources": priority_state,
             "discovery_coverage": discovery_coverage,
         }
-        return payload if healthy else JSONResponse(status_code=503, content=payload)
+        return JSONResponse(status_code=200 if healthy else 503, content=jsonable_encoder(payload))
 
     return app

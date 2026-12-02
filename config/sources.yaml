@@ -478,3 +478,36 @@ sources:
     rate_limit_seconds: 3
     source_timezone: America/Los_Angeles
     date_dayfirst: false
+  # CNCF's canonical public community platform. Only the Online Programs
+  # chapter's upcoming cards are followed; dated on-demand releases fail policy.
+  - name: cncf_online_programs
+    adapter: public_page
+    platform: official
+    url: https://community2.cncf.io/cncf-online-programs/
+    allowed_domains: [community2.cncf.io]
+    detail_link_selectors:
+      - "[data-testid^='data-block-for-upcomingEvents-'] a[href*='/events/details/cncf-cncf-online-programs-presents-']"
+    detail_link_prefixes: [/events/details/cncf-cncf-online-programs-presents-]
+    max_detail_pages: 4
+    rotate_details: true
+    enabled: true
+    priority: false
+    cadence_hours: 12
+    rate_limit_seconds: 3
+  # The University LIVE details have an explicit GMT schedule and a public
+  # agenda. Other ScyllaDB workshop pages do not consistently expose a clock.
+  - name: scylladb_university
+    adapter: public_page
+    platform: official
+    url: https://www.scylladb.com/company/events/
+    allowed_domains: [www.scylladb.com, lp.scylladb.com]
+    allowed_registration_domains: [lp.scylladb.com]
+    detail_link_selectors:
+      - ".upcoming-events-holder article.free-training h3 a[href*='/university-live-']"
+    detail_link_prefixes: [https://lp.scylladb.com/university-live-]
+    max_detail_pages: 3
+    rotate_details: true
+    enabled: true
+    priority: false
+    cadence_hours: 12
+    rate_limit_seconds: 3

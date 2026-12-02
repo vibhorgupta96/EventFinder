@@ -196,7 +196,7 @@ def test_legacy_database_upgrade_preserves_runs_and_digest_rows(tmp_path):
             text("SELECT body, event_change_ids FROM digest_deliveries WHERE id=1")
         ).one() == ("saved digest", "[1]")
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "0003_discovery_coverage"
+            "0007_calendar_retirement"
         )
 
 
@@ -214,3 +214,132 @@ def test_fresh_database_includes_discovery_tables(tmp_path):
         run_columns = {row[1] for row in connection.execute(text("PRAGMA table_info(source_runs)"))}
     assert {"source_discovery_state", "discovered_calendars"}.issubset(tables)
     assert "coverage" in run_columns
+
+
+def test_disabled_calendar_frees_active_capacity(session):
+    from eventfinder.models import DiscoveredCalendar
+
+    for index in range(MAX_DISCOVERED_CALENDARS):
+        upsert_calendar(session, url=f"https://luma.com/cal{index}",
+                        event_url="https://luma.com/eventone", parent_source="parent", observed_at=NOW)
+    old = session.get(DiscoveredCalendar, "https://luma.com/cal0")
+    old.enabled = False
+    session.add(old)
+    session.commit()
+    upsert_calendar(session, url="https://luma.com/newcalendar", event_url="https://luma.com/eventone",
+                    parent_source="parent", observed_at=NOW)
+    assert len(list_calendars(session)) == MAX_DISCOVERED_CALENDARS
+    assert session.get(DiscoveredCalendar, "https://luma.com/cal0").enabled is False
+
+
+def test_changed_profile_does_not_import_previous_run(session):
+    from eventfinder.discovery_store import backfill_progress, backfill_state_key
+    from eventfinder.models import SourceRun
+
+    queries = ["first", "second"]
+    session.add(SourceRun(source_name="search", started_at=NOW, coverage={
+        "initial_backfill_revision": 2,
+        "profile_fingerprint": backfill_state_key("search", queries),
+        "search_query": "first", "provider_attempts": [{"status": "empty"}],
+    }))
+    session.commit()
+    assert backfill_progress(session, "search", queries)["completed"] == 1
+    assert backfill_progress(session, "search", list(reversed(queries)))["completed"] == 0
+
+
+def test_source_identity_upgrade_preserves_legacy_and_allows_independent_profiles(tmp_path):
+    from eventfinder.models import Event, EventChange
+
+    path = tmp_path / "source-identity.sqlite3"
+    config = _alembic_config(path)
+    command.upgrade(config, "0003_discovery_coverage")
+    engine = make_engine(f"sqlite:///{path}")
+    event_url = "https://example.test/event"
+    with Session(engine) as session:
+        session.add(Event(id=42, canonical_url=event_url, normalized_key="legacy", title="Legacy event"))
+        session.commit()
+        session.add(EventChange(id=43, event_id=42, change_type="new_event", observed_at=NOW, digested_at=NOW))
+        session.commit()
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO event_sources (id, event_id, source_name, source_url, evidence, observed_at)
+            VALUES (1, 42, 'trusted', :url, '{"parser":"json_ld"}', '2026-11-09')
+        """), {"url": event_url})
+        connection.execute(text("""
+            INSERT INTO digest_runs (id, digest_date, started_at, status, event_change_ids)
+            VALUES (2, '2026-11-09', '2026-11-09', 'sent', '[43]')
+        """))
+        connection.execute(text("""
+            INSERT INTO digest_deliveries
+                (id, digest_run_id, chunk_index, body, event_change_ids, sent_at, attempt_count)
+            VALUES (3, 2, 0, 'sent legacy chunk', NULL, '2026-11-09', 1)
+        """))
+        connection.execute(text("""
+            INSERT INTO discovered_calendars
+                (url, source_name, discovered_from, parent_source, discovered_at, last_seen_at)
+            VALUES ('https://luma.com/builders', 'auto_luma_old', 'https://luma.com/event',
+                    'luma_search', '2026-11-09', '2026-11-09')
+        """))
+    command.upgrade(config, "head")
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO event_sources (id, event_id, source_name, source_url, evidence, observed_at)
+            VALUES (2, 42, 'other', :url, '{}', '2026-11-09')
+        """), {"url": event_url})
+        rows = connection.execute(text("SELECT id, event_id, source_name, evidence FROM event_sources ORDER BY id")).all()
+        assert connection.execute(text("SELECT id, event_id FROM event_changes")).one() == (43, 42)
+        assert connection.execute(text("SELECT event_change_ids, status FROM digest_runs")).one() == ("[43]", "sent")
+        assert connection.execute(text("SELECT event_change_ids, outcome, body FROM digest_deliveries")).one() == (
+            None, "confirmed", "sent legacy chunk",
+        )
+        assert connection.execute(text("SELECT source_name, enabled, retired_at FROM discovered_calendars")).one() == (
+            "auto_luma_old", 1, None,
+        )
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+        assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
+    assert rows == [(1, 42, "trusted", '{"parser":"json_ld"}'), (2, 42, "other", "{}")]
+
+
+def test_calendar_retirement_retains_provenance_and_prevents_immediate_churn(session):
+    from eventfinder.discovery_store import CalendarCapacityError
+    from eventfinder.models import DiscoveredCalendar, SourceRun
+
+    def add(index, when):
+        return upsert_calendar(session, url=f"https://luma.com/calendar{index}",
+                               event_url=f"https://luma.com/event{index}",
+                               parent_source="luma_search", observed_at=when)
+
+    old = add(0, NOW - timedelta(days=60))
+    old_url, old_source = old.url, old.source_name
+    for index in range(1, MAX_DISCOVERED_CALENDARS):
+        add(index, NOW)
+    for days in (12, 6):
+        session.add(SourceRun(source_name=old_source, finished_at=NOW - timedelta(days=days),
+                              error="network failure"))
+    session.commit()
+    with pytest.raises(CalendarCapacityError):
+        add(25, NOW)
+    for days in range(1, 12):
+        session.add(SourceRun(source_name=old_source, finished_at=NOW - timedelta(days=days, hours=12),
+                              error="network failure"))
+    session.commit()
+    add(25, NOW)
+    assert len(list_calendars(session)) == MAX_DISCOVERED_CALENDARS
+    retired = session.get(DiscoveredCalendar, old_url)
+    assert not retired.enabled
+    assert retired.source_name == old_source
+    assert retired.discovered_from == "https://luma.com/event0"
+    assert retired.retirement_reason
+    with pytest.raises(CalendarCapacityError, match="cooldown"):
+        add(0, NOW + timedelta(days=1))
+
+
+def test_search_profile_changes_invalidate_coverage(session):
+    from eventfinder.discovery_store import backfill_progress, backfill_state_key, save_cursor
+
+    queries = ["ai workshop"]
+    first = {"platform": "meetup", "allowed_domains": ["meetup.com"]}
+    changed = {"platform": "meetup", "allowed_domains": ["other.test"]}
+    save_cursor(session, backfill_state_key("search", queries, first), 1)
+    assert backfill_progress(session, "search", queries, first)["completed"] == 1
+    assert backfill_progress(session, "search", queries, changed)["completed"] == 0

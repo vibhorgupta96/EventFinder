@@ -28,7 +28,7 @@ organizers:
     domains: [cncf.io, community.cncf.io]
     trust: high
     online_allowed: true
-    source_profiles: [cncf_events, cncf_bengaluru]
+    source_profiles: [cncf_events, cncf_bengaluru, cncf_online_programs]
   - name: Hasgeek
     aliases: [HasGeek]
     domains: [hasgeek.com]
@@ -122,3 +122,9 @@ organizers:
     trust: medium
     online_allowed: false
     source_profiles: [trailblazer_developers_bengaluru]
+  - name: ScyllaDB
+    aliases: [ScyllaDB University, ScyllaDB University LIVE]
+    domains: [www.scylladb.com, lp.scylladb.com]
+    trust: high
+    online_allowed: true
+    source_profiles: [scylladb_university]

@@ -71,7 +71,6 @@ async def test_provider_and_model_are_recorded_in_classification(candidate, conf
     assert assessment.ai_provenance == {
         "provider": "fixture",
         "model": "fixture-model",
-        "rationale": "The agenda is technical.",
     }
 
 

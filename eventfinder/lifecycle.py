@@ -8,6 +8,8 @@ import plistlib
 import subprocess
 from pathlib import Path
 
+from eventfinder.config import get_file_config
+
 LABEL = "com.eventfinder.app"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOG_DIR = Path.home() / "Library" / "Logs" / "EventFinder"
@@ -52,23 +54,36 @@ def _launchctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["launchctl", *args], text=True, check=check, capture_output=True)
 
 
+def _loaded() -> bool:
+    result = _launchctl("print", _domain_target(), check=False)
+    if result.returncode == 0:
+        return True
+    message = (result.stderr or "").lower()
+    if "could not find service" in message or "not found" in message:
+        return False
+    raise RuntimeError(f"Unable to inspect launch agent: {result.stderr.strip()}")
+
+
 def start() -> None:
+    if _loaded():
+        print(f"{LABEL} is already loaded")
+        return
     install()
-    _launchctl("bootout", _domain_target(), check=False)
     _launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST_PATH))
-    _launchctl("kickstart", "-k", _domain_target())
-    print(f"Started {LABEL}; dashboard: http://127.0.0.1:8766")
+    server = get_file_config().server
+    print(f"Started {LABEL}; dashboard: http://{server.host}:{server.port}")
 
 
 def stop() -> None:
-    result = _launchctl("bootout", _domain_target(), check=False)
-    if result.returncode:
+    if not _loaded():
         print(f"{LABEL} was not loaded")
-    else:
-        print(f"Stopped {LABEL}")
+        return
+    _launchctl("bootout", _domain_target())
+    print(f"Stopped {LABEL}")
 
 
 def restart() -> None:
+    stop()
     start()
 
 
@@ -82,7 +97,24 @@ def logs() -> None:
     for path in (LOG_DIR / "stdout.log", LOG_DIR / "stderr.log"):
         print(f"\n== {path} ==")
         if path.exists():
-            print("".join(path.read_text(encoding="utf-8", errors="replace").splitlines(True)[-100:]), end="")
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                position = stream.tell()
+                chunks = []
+                lines = 0
+                remaining = 256 * 1024
+                while position and lines <= 100 and remaining:
+                    size = min(8192, position, remaining)
+                    remaining -= size
+                    position -= size
+                    stream.seek(position)
+                    chunk = stream.read(size)
+                    chunks.append(chunk)
+                    lines += chunk.count(b"\n")
+                tail = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+                if position and not remaining:
+                    print("(log tail limited to 256 KiB)")
+                print("".join(tail.splitlines(keepends=True)[-100:]), end="")
         else:
             print("(no log yet)")
 

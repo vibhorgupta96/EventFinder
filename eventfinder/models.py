@@ -55,7 +55,7 @@ class Event(SQLModel, table=True):
 
 class EventSource(SQLModel, table=True):
     __tablename__ = "event_sources"
-    __table_args__ = (UniqueConstraint("event_id", "source_url", name="uq_event_source_url"),)
+    __table_args__ = (UniqueConstraint("event_id", "source_url", "source_name", name="uq_event_source_identity"),)
 
     id: int | None = Field(default=None, primary_key=True)
     event_id: int = Field(foreign_key="events.id", index=True)
@@ -116,6 +116,8 @@ class DiscoveredCalendar(SQLModel, table=True):
     last_seen_at: datetime = Field(default_factory=utcnow, index=True)
     last_attempt_at: datetime | None = Field(default=None, index=True)
     enabled: bool = True
+    retired_at: datetime | None = None
+    retirement_reason: str | None = None
 
 
 class DigestRun(SQLModel, table=True):
@@ -144,3 +146,6 @@ class DigestDelivery(SQLModel, table=True):
     error: str | None = None
     attempt_count: int = 0
     next_attempt_at: datetime | None = Field(default=None, index=True)
+    # An in-flight request may already have been accepted by Telegram.
+    outcome: str = "pending"
+    attempt_started_at: datetime | None = None

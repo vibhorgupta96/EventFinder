@@ -49,6 +49,13 @@ class SchedulerConfig(BaseModel):
     digest_hour_ist: int = Field(default=9, ge=0, le=23)
     timezone: str = "Asia/Kolkata"
 
+    @field_validator("timezone")
+    @classmethod
+    def validate_digest_timezone(cls, value: str) -> str:
+        if value != "Asia/Kolkata":
+            raise ValueError("the daily digest currently supports Asia/Kolkata only")
+        return value
+
 
 class PolicyConfig(BaseModel):
     near_future_days: int = Field(default=60, ge=1)
@@ -112,7 +119,7 @@ class SourceDefinition(BaseModel):
     # Naive (timezone-less) dates on this source's pages are factually local to
     # this IANA zone; this never overrides a date that already carries an
     # explicit offset/timezone in the source evidence.
-    source_timezone: str = "Asia/Kolkata"
+    source_timezone: str | None = None
     # Ambiguous numeric dates (e.g. 03/04/2026) on this source are interpreted
     # day-first (India/most-of-world convention) unless disabled for sources
     # that publish month-first (US) dates.
@@ -120,7 +127,9 @@ class SourceDefinition(BaseModel):
 
     @field_validator("source_timezone")
     @classmethod
-    def validate_source_timezone(cls, value: str) -> str:
+    def validate_source_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         try:
             ZoneInfo(value)
         except ZoneInfoNotFoundError as error:

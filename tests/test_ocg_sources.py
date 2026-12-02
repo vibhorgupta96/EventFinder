@@ -396,6 +396,7 @@ async def test_cncf_bengaluru_without_upcoming_events_returns_no_candidates():
     requested, result = await _fetch({GROUP_URL.removeprefix("https://ocgroups.dev"): _read("ocg_group_no_upcoming.html")})
     assert requested == [("ocgroups.dev", "/robots.txt"), ("ocgroups.dev", "/cncf/group/52r68y4")]
     assert result.candidates == []
+    assert result.coverage["explicit_empty"] is True
 
 
 def test_ocg_attendance_is_trusted_observed_event_provenance():

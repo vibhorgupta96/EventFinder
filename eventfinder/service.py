@@ -11,12 +11,14 @@ from urllib.parse import urlsplit
 
 import httpx
 from loguru import logger
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from eventfinder.ai import AIClassifier
 from eventfinder.config import FileConfig, OrganizersRegistry, SourceDefinition, SourcesRegistry
 from eventfinder.discovery_store import (
     INITIAL_BACKFILL_REVISION,
+    CalendarCapacityError,
     backfill_progress,
     backfill_state_key,
     get_cursor,
@@ -26,7 +28,13 @@ from eventfinder.discovery_store import (
     upsert_calendar,
 )
 from eventfinder.domain import EventCandidate
-from eventfinder.models import DiscoveredCalendar, Event, EventSource, SourceRun
+from eventfinder.models import (
+    DiscoveredCalendar,
+    Event,
+    EventSource,
+    SourceDiscoveryState,
+    SourceRun,
+)
 from eventfinder.policy import (
     _excluded,
     _ineligible,
@@ -36,6 +44,7 @@ from eventfinder.policy import (
     is_bengaluru,
 )
 from eventfinder.repository import (
+    _previously_notified,
     expire_past_events,
     find_existing,
     finish_source_run,
@@ -197,6 +206,8 @@ def _observed_event_provenance(source: EventSource, definition: SourceDefinition
             and isinstance(observed_event, dict)
             and str(observed_event.get("eventId")) == webinar_id
         )
+    if parser == "scylladb_university:schedule":
+        return definition.name == "scylladb_university" and same_event_destination(source.source_url, canonical_url)
     return isinstance(parser, str) and (
         parser in {"json_ld", "embedded_json", "opengraph", "meetup:apollo", "ocg:attendance"}
         or parser.endswith((":semantic_labels", ":html"))
@@ -265,6 +276,42 @@ def _review_refresh_at(sources: list[EventSource]) -> datetime | None:
     return max(attempts) if attempts else None
 
 
+def _search_profile(definition: SourceDefinition) -> dict:
+    """Coverage changes when retrieval boundaries or parsing semantics change."""
+    return definition.model_dump(include={
+        "platform", "allowed_domains", "allowed_registration_domains", "search_detail_pages",
+        "registration_detail_domains", "source_timezone", "date_dayfirst", "discover_calendars",
+    })
+
+
+def backfill_progress_for_definitions(session: Session, definitions: list[SourceDefinition]) -> dict:
+    progress = {}
+    definitions = [d for d in definitions if d.enabled and d.adapter == "search" and d.query]
+    keys = {d.name: backfill_state_key(d.name, [d.query, *d.search_queries], _search_profile(d))
+            for d in definitions}
+    states = {row.source_name: row for row in session.exec(
+        select(SourceDiscoveryState).where(SourceDiscoveryState.source_name.in_(list(keys.values())))
+    ).all()}
+    missing = [name for name, key in keys.items() if key not in states]
+    histories = {name: [] for name in missing}
+    if missing:
+        ranked = select(SourceRun.id, func.row_number().over(
+            partition_by=SourceRun.source_name, order_by=SourceRun.started_at.desc()
+        ).label("rank")).where(SourceRun.source_name.in_(missing)).subquery()
+        rows = session.exec(select(SourceRun).join(ranked, SourceRun.id == ranked.c.id)
+                            .where(ranked.c.rank <= 100)).all()
+        for row in rows:
+            histories[row.source_name].append(row)
+    for definition in definitions:
+        queries = [definition.query, *definition.search_queries]
+        state = states.get(keys[definition.name])
+        progress[definition.name] = backfill_progress(
+            session, definition.name, queries, _search_profile(definition),
+            state=state, history=histories.get(definition.name, []), batched=True,
+        )
+    return progress
+
+
 class DiscoveryService:
     def __init__(
         self,
@@ -286,10 +333,33 @@ class DiscoveryService:
         self.safety = safety or URLSafety()
         self.robots_policy = RobotsPolicy(client, self.safety)
         self.limiter = limiter or RequestLimiter()
+        def cooldown_key(url: str) -> str:
+            parsed = urlsplit(url)
+            return "cooldown_" + hashlib.sha256(f"{parsed.scheme}://{parsed.netloc}".encode()).hexdigest()
+
+        def cooldown_get(url: str) -> int:
+            with self.session_factory() as session:
+                return get_cursor(session, cooldown_key(url))
+
+        def cooldown_set(url: str, deadline: int) -> None:
+            with self.session_factory() as session:
+                save_cursor(session, cooldown_key(url), deadline)
+
+        self.limiter.cooldown_get = cooldown_get
+        self.limiter.cooldown_set = cooldown_set
         self._calendar_verification_budget = _MAX_CALENDAR_VERIFICATIONS_PER_RUN
         self._cycle_failed_search_queries: dict[str, set[str]] = {}
 
+    def _origin_is_cooling(self, url: str) -> bool:
+        try:
+            self.limiter.check_cooldown(url)
+        except SourceFetchError:
+            return True
+        return False
+
     def _should_run(self, definition: SourceDefinition, force: bool) -> bool:
+        if definition.url and self._origin_is_cooling(definition.url):
+            return False
         if force:
             return True
         with self.session_factory() as session:
@@ -311,9 +381,10 @@ class DiscoveryService:
         totals = {"sources": 0, "fetched": 0, "accepted": 0, "review": 0, "rejected": 0, "errors": 0}
         self._calendar_verification_budget = _MAX_CALENDAR_VERIFICATIONS_PER_RUN
         self._cycle_failed_search_queries = {}
+        now = datetime.now(UTC)
         with self.session_factory() as session:
-            revalidate_notification_policy(session, self.config)
-            totals["expired"] = expire_past_events(session)
+            revalidate_notification_policy(session, self.config, now, organizers=self.organizers)
+            totals["expired"] = expire_past_events(session, now)
         for definition in self.sources.sources:
             if not definition.enabled or not self._should_run(definition, force):
                 continue
@@ -329,13 +400,8 @@ class DiscoveryService:
 
     def initial_backfill_progress(self) -> dict[str, dict[str, int]]:
         """Read progress for the currently configured enabled search sources."""
-        progress = {}
         with self.session_factory() as session:
-            for definition in self.sources.sources:
-                if definition.enabled and definition.adapter == "search" and definition.query:
-                    queries = [definition.query, *definition.search_queries]
-                    progress[definition.name] = backfill_progress(session, definition.name, queries)
-        return progress
+            return backfill_progress_for_definitions(session, self.sources.sources)
 
     async def run_initial_backfill(
         self, max_queries: int = 12, max_queries_per_source: int = 3, max_seconds: float = 300
@@ -364,8 +430,8 @@ class DiscoveryService:
                 if counts[definition.name] >= max_queries_per_source:
                     continue
                 with self.session_factory() as session:
-                    self._bootstrap_backfill_history(session, definition.name, queries)
-                    state_name = backfill_state_key(definition.name, queries)
+                    self._bootstrap_backfill_history(session, definition.name, queries, _search_profile(definition))
+                    state_name = backfill_state_key(definition.name, queries, _search_profile(definition))
                     mask = get_cursor(session, state_name)
                     start_index = get_cursor(session, definition.name) % len(queries)
                     failed_before_backfill = cycle_failures.get(definition.name, set())
@@ -399,9 +465,9 @@ class DiscoveryService:
         return summary
 
     @staticmethod
-    def _bootstrap_backfill_history(session: Session, source_name: str, queries: list[str]) -> None:
+    def _bootstrap_backfill_history(session: Session, source_name: str, queries: list[str], profile: dict | None = None) -> None:
         """Seed bits only from recent exact-query coverage with a completed provider response."""
-        state_name = backfill_state_key(source_name, queries)
+        state_name = backfill_state_key(source_name, queries, profile)
         mask = get_cursor(session, state_name)
         # SourceRun history is bounded to avoid an unbounded bootstrap scan.
         rows = session.exec(
@@ -410,7 +476,8 @@ class DiscoveryService:
         ).all()
         for row in rows:
             coverage = row.coverage if isinstance(row.coverage, dict) else {}
-            if coverage.get("initial_backfill_revision") != INITIAL_BACKFILL_REVISION:
+            if (coverage.get("initial_backfill_revision") != INITIAL_BACKFILL_REVISION
+                    or coverage.get("profile_fingerprint") != state_name):
                 continue
             query = coverage.get("search_query")
             attempts = coverage.get("provider_attempts", [])
@@ -429,12 +496,18 @@ class DiscoveryService:
             calendars = list_calendars(session, limit=25)
         due: list[DiscoveredCalendar] = []
         for calendar in calendars:
+            if self._origin_is_cooling(calendar.url):
+                continue
             attempted = calendar.last_attempt_at
             if attempted is not None:
                 attempted = attempted.replace(tzinfo=UTC) if attempted.tzinfo is None else attempted.astimezone(UTC)
             if force or attempted is None or now - attempted >= timedelta(hours=_AUTO_CALENDAR_CADENCE_HOURS):
                 due.append(calendar)
-        for calendar in due[:_MAX_AUTO_CALENDARS_PER_RUN]:
+        for calendar in due:
+            if totals["sources"] >= _MAX_AUTO_CALENDARS_PER_RUN:
+                break
+            if self._origin_is_cooling(calendar.url):
+                continue
             with self.session_factory() as session:
                 mark_calendar_attempt(session, calendar.url, now)
             definition = _auto_calendar_definition(calendar)
@@ -462,7 +535,7 @@ class DiscoveryService:
         if not any(isinstance(item, dict) and item.get("status") in {"success", "empty"}
                    for item in attempts):
             return
-        key = backfill_state_key(definition.name, queries)
+        key = backfill_state_key(definition.name, queries, _search_profile(definition))
         save_cursor(session, key, get_cursor(session, key) | (1 << queries.index(query)))
 
     def _note_cycle_failed_search_query(self, definition: SourceDefinition, query_index: int) -> None:
@@ -506,10 +579,12 @@ class DiscoveryService:
                 })
                 if definition.adapter == "search":
                     error_coverage["initial_backfill_revision"] = INITIAL_BACKFILL_REVISION
+                    if definition.query:
+                        error_coverage["profile_fingerprint"] = backfill_state_key(definition.name, [definition.query, *definition.search_queries], _search_profile(definition))
                 self._record_backfill_query(session, definition, error_coverage)
                 if query_cursor is None and definition.adapter == "search" and definition.query:
                     queries = [definition.query, *definition.search_queries]
-                    key = backfill_state_key(definition.name, queries)
+                    key = backfill_state_key(definition.name, queries, _search_profile(definition))
                     if not get_cursor(session, key) & (1 << (cursor % len(queries))):
                         self._note_cycle_failed_search_query(definition, cursor)
                 if isinstance(error_coverage.get("detail_next_cursor"), int) and definition.adapter == "search":
@@ -553,10 +628,12 @@ class DiscoveryService:
                 save_cursor(session, definition.name, result.coverage["next_cursor"])
             if definition.adapter == "search":
                 result.coverage["initial_backfill_revision"] = INITIAL_BACKFILL_REVISION
+                if definition.query:
+                    result.coverage["profile_fingerprint"] = backfill_state_key(definition.name, [definition.query, *definition.search_queries], _search_profile(definition))
             self._record_backfill_query(session, definition, result.coverage)
             if query_cursor is None and definition.adapter == "search" and definition.query:
                 queries = [definition.query, *definition.search_queries]
-                key = backfill_state_key(definition.name, queries)
+                key = backfill_state_key(definition.name, queries, _search_profile(definition))
                 if not get_cursor(session, key) & (1 << (cursor % len(queries))):
                     self._note_cycle_failed_search_query(definition, cursor)
             if isinstance(result.coverage.get("detail_next_cursor"), int) and definition.adapter == "search":
@@ -569,7 +646,7 @@ class DiscoveryService:
             initial_status_by_id: dict[int, str | None] = {}
             seen_candidates: set[str] = set()
             for candidate in result.candidates:
-                existing_before = find_existing(session, candidate)
+                existing_before = find_existing(session, candidate, organizers=self.organizers)
                 before_id = existing_before.id if existing_before else None
                 old_status = existing_before.status if existing_before else None
                 try:
@@ -582,7 +659,7 @@ class DiscoveryService:
                 if candidate.canonical_url in seen_candidates:
                     continue
                 seen_candidates.add(candidate.canonical_url)
-                saved = find_existing(session, candidate)
+                saved = find_existing(session, candidate, organizers=self.organizers)
                 if saved is not None and saved.id is not None:
                     if saved.id not in initial_status_by_id:
                         # Classify a merged record from its state before its first
@@ -596,7 +673,7 @@ class DiscoveryService:
                     review += 1
                 else:
                     rejected += 1
-            verified_calendars, calendar_rejections = await self._persist_verified_calendar_hints(
+            verified_calendars, calendar_rejections, capacity_rejections = await self._persist_verified_calendar_hints(
                 definition,
                 result.calendar_hints,
                 persisted,
@@ -624,12 +701,13 @@ class DiscoveryService:
                         "calendar_hints_found": len(result.calendar_hints),
                         "calendars_verified": verified_calendars,
                         "calendar_hints_rejected": calendar_rejections,
+                        "calendar_capacity_rejections": capacity_rejections,
                     }
                 )
             detail_error, detail_errors = _detail_hydration_error(result)
             zero_parse_error = (
                 "priority source returned zero candidates or interstitial page"
-                if definition.priority and not result.candidates and not detail_error
+                if definition.priority and not result.candidates and not detail_error and not coverage.get("explicit_empty")
                 else None
             )
             run_error = "; ".join(
@@ -655,7 +733,7 @@ class DiscoveryService:
                 "accepted": accepted,
                 "review": review,
                 "rejected": rejected,
-                "errors": candidate_errors + detail_errors,
+                "errors": candidate_errors + detail_errors + int(bool(zero_parse_error)),
             }
 
     async def _persist_verified_calendar_hints(
@@ -663,12 +741,12 @@ class DiscoveryService:
         definition: SourceDefinition,
         hints: list[dict[str, str]],
         persisted: dict[str, EventCandidate],
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, int]:
         """Add only public Luma calendars that link back to a persisted event."""
 
         if not definition.discover_calendars or definition.platform != "luma":
-            return 0, len(hints)
-        verified = rejected = 0
+            return 0, len(hints), 0
+        verified = rejected = capacity_rejections = 0
         seen: set[str] = set()
         for hint in hints:
             if self._calendar_verification_budget <= 0:
@@ -717,12 +795,14 @@ class DiscoveryService:
                         observed_at=candidate.evidence.observed_at,
                     )
                 verified += 1
+            except CalendarCapacityError:
+                capacity_rejections += 1
             except ValueError as error:
                 # A full bounded queue or a changed public URL is a coverage
                 # signal. It must not prevent ordinary event persistence.
                 logger.info("Skipping discovered Luma calendar {}: {}", normalized_calendar, error)
                 rejected += 1
-        return verified, rejected
+        return verified, rejected, capacity_rejections
 
     async def _calendar_links_event(self, calendar_url: str, event_url: str) -> bool:
         """Use the public page parser to verify that a calendar lists the event."""
@@ -759,7 +839,7 @@ class DiscoveryService:
         )
 
     async def _persist_candidate(self, session: Session, candidate: EventCandidate) -> str:
-        existing = find_existing(session, candidate)
+        existing = find_existing(session, candidate, organizers=self.organizers)
         if (
             existing
             and existing.registration_state in {"unknown", "closed"}
@@ -772,12 +852,14 @@ class DiscoveryService:
             self.config,
             self.organizers,
             classifier=self.classifier,
+            now=candidate.evidence.observed_at,
         )
-        upsert_candidate(session, candidate, assessment, self.config)
+        upsert_candidate(session, candidate, assessment, self.config,
+                         now=candidate.evidence.observed_at, organizers=self.organizers)
         return assessment.status
 
     async def refresh_known_events(self, limit: int = 50) -> dict[str, int]:
-        """Refresh factual registration/status fields from known public event pages."""
+        """Refresh eligibility and registration facts on known public event pages."""
 
         now = datetime.now(UTC)
         limit = max(0, min(limit, 50))
@@ -793,7 +875,6 @@ class DiscoveryService:
                     select(Event)
                     .where(Event.status == "eligible")
                     .order_by(Event.starts_at)
-                    .limit(limit)
                 ).all()
             )
             review = list(session.exec(select(Event).where(
@@ -801,16 +882,23 @@ class DiscoveryService:
                 Event.relevance_reason.in_([
                     "Free admission is not verified",
                     "Legacy free admission lacks event-specific evidence",
+                    "Online attendance and start time are not verified",
+                    "Online agenda lacks a concrete engineering subject or activity",
                 ]),
                 Event.starts_at >= now,
                 Event.starts_at <= now + timedelta(days=self.config.policy.newly_opened_extended_days),
             )).all())
+            terminal = list(session.exec(select(Event).where(
+                Event.registration_state.in_(["sold_out", "closed"]),
+                Event.starts_at >= now,
+            )).all())
+            terminal = [event for event in terminal if _previously_notified(session, event)]
             provenance = {
                 event.id: list(session.exec(select(EventSource).where(EventSource.event_id == event.id)).all())
-                for event in [*eligible, *review]
+                for event in [*eligible, *review, *terminal]
             }
         origins = {event.id: _refresh_origin(event, provenance[event.id], definitions)
-                   for event in [*eligible, *review]}
+                   for event in [*eligible, *review, *terminal]}
         # Filter cooling rows before applying the cap. Oldest attempts go
         # first so a repeatedly unavailable source cannot starve other rows.
         due = []
@@ -822,14 +910,51 @@ class DiscoveryService:
             if attempted_at and now - attempted_at < timedelta(hours=origin[1].cadence_hours):
                 continue
             due.append((attempted_at or datetime.min.replace(tzinfo=UTC), event.id, event))
+        unattributed = 0
+        eligible_due = []
+        for event in eligible:
+            visibility_end = event.ends_at or event.starts_at
+            if visibility_end and (visibility_end.replace(tzinfo=UTC) if visibility_end.tzinfo is None else visibility_end.astimezone(UTC)) < now:
+                continue
+            origin = origins[event.id]
+            if origin is None:
+                unattributed += 1
+                continue
+            attempted_at = _review_refresh_at(provenance[event.id])
+            if attempted_at and now - attempted_at < timedelta(hours=origin[1].cadence_hours):
+                continue
+            eligible_due.append((attempted_at or datetime.min.replace(tzinfo=UTC), event.id, event))
+        eligible = [item[2] for item in sorted(eligible_due, key=lambda item: item[:2])]
         review_budget = min(10, max(1, limit // 5))
         if eligible:
             review_budget = min(review_budget, limit - 1)
         recovering = [item[2] for item in sorted(due, key=lambda item: item[:2])[:review_budget]]
-        recovery_ids = {event.id for event in recovering}
-        events = [*eligible[:limit - len(recovering)], *recovering]
-        refreshed = errors = skipped = 0
+        terminal_due = []
+        for event in terminal:
+            if any(event.id == item.id for item in recovering):
+                continue
+            origin = origins[event.id]
+            if origin is None:
+                continue
+            attempted_at = _review_refresh_at(provenance[event.id])
+            if attempted_at and now - attempted_at < timedelta(hours=origin[1].cadence_hours):
+                continue
+            terminal_due.append((attempted_at or datetime.min.replace(tzinfo=UTC), event.id, event))
+        terminal_budget = min(10, max(1, limit // 5), max(0, limit - len(recovering)))
+        terminal_events = [item[2] for item in sorted(terminal_due, key=lambda item: item[:2])[:terminal_budget]]
+        reserved_ids = {event.id for event in [*recovering, *terminal_events]}
+        primary = [event for event in eligible if event.id not in reserved_ids]
+        primary_budget = limit - len(recovering) - len(terminal_events)
+        events = [*primary[:primary_budget], *recovering, *terminal_events, *primary[primary_budget:]]
+        refreshed = errors = 0
+        skipped = unattributed
+        feed_results = {}
+        attempted_ids = set()
         for event in events:
+            if len(attempted_ids) >= limit:
+                break
+            if event.id in attempted_ids:
+                continue
             visibility_end = event.ends_at or event.starts_at
             if visibility_end and (
                 visibility_end.replace(tzinfo=UTC) if visibility_end.tzinfo is None else visibility_end.astimezone(UTC)
@@ -841,22 +966,26 @@ class DiscoveryService:
                 skipped += 1
                 continue
             attributed_source, original = origin
-            if event.id in recovery_ids:
-                # This is an operational cooldown, never an admission fact.
-                # Save attempts before fetching so denial/error paths respect
-                # the same source cadence as successful refreshes.
-                with self.session_factory() as session:
-                    source_row = session.get(EventSource, attributed_source.id)
-                    if source_row is not None:
-                        source_row.evidence = {**source_row.evidence,
-                                               "admission_review_refresh_at": now.isoformat()}
-                        session.add(source_row)
-                        session.commit()
+            definition = _refresh_definition(original, event)
+            try:
+                self.limiter.check_cooldown(definition.url or event.canonical_url)
+            except SourceFetchError:
+                continue
+            attempted_ids.add(event.id)
+            # This is an operational cooldown, never an admission fact.
+            # Save attempts before fetching so denial/error paths respect
+            # the same source cadence as successful refreshes.
+            with self.session_factory() as session:
+                source_row = session.get(EventSource, attributed_source.id)
+                if source_row is not None:
+                    source_row.evidence = {**source_row.evidence,
+                                           "admission_review_refresh_at": now.isoformat()}
+                    session.add(source_row)
+                    session.commit()
             # Preserve source identity, parsing conventions and boundaries;
             # refreshing one event must not crawl its related-event links.
             # NVIDIA's verified HashRouter identities exist only in its feed;
             # refetch that configured feed and filter to this event below.
-            definition = _refresh_definition(original, event)
             try:
                 source = make_source(
                     definition,
@@ -868,8 +997,17 @@ class DiscoveryService:
                 # A permitted redirect host is not automatically a permitted
                 # registration host merely because it is the refreshed URL.
                 source.allowed_registration_domains = _source_domains(original, registration=True)
-                result = await source.fetch()
+                if original.platform == "nvidia_webinar" and original.url in feed_results:
+                    result = feed_results[original.url]
+                    if isinstance(result, Exception):
+                        raise result
+                else:
+                    result = await source.fetch()
+                    if original.platform == "nvidia_webinar":
+                        feed_results[original.url] = result
             except (SourceFetchError, httpx.HTTPError, ValueError) as error:
+                if original.platform == "nvidia_webinar":
+                    feed_results[original.url] = error
                 logger.info("Could not refresh {}: {}", event.canonical_url, error)
                 errors += 1
                 continue
@@ -880,7 +1018,7 @@ class DiscoveryService:
             with self.session_factory() as session:
                 persisted = False
                 for candidate in matching:
-                    existing = find_existing(session, candidate)
+                    existing = find_existing(session, candidate, organizers=self.organizers)
                     if existing is not None and existing.id == event.id:
                         await self._persist_candidate(session, candidate)
                         persisted = True

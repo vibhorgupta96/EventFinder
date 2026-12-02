@@ -23,13 +23,13 @@ def _html(*nodes: dict) -> str:
     return f'<script type="application/ld+json">{json.dumps(list(nodes))}</script>'
 
 
-def _node(url: str, organizer: str, *, timezone: str = "Asia/Kolkata") -> dict:
-    future = (datetime.now(UTC) + timedelta(days=8)).astimezone(ZoneInfo(timezone))
+def _node(url: str, organizer: str, *, timezone: str | None = None) -> dict:
+    future = (datetime.now(UTC) + timedelta(days=8)).astimezone(ZoneInfo(timezone or "Asia/Kolkata"))
     return {
         "@type": "Event", "name": "AI engineering workshop", "url": url,
-        "description": "Technical AI systems and LLM engineering workshop",
+        "description": "Build and debug an LLM inference pipeline",
         "organizer": organizer,
-        "startDate": future.replace(hour=18, minute=0, second=0, microsecond=0, tzinfo=None).isoformat(),
+        "startDate": future.replace(hour=18, minute=0, second=0, microsecond=0, tzinfo=None if timezone else future.tzinfo).isoformat(),
         "eventAttendanceMode": "https://schema.org/OnlineEventAttendanceMode",
         "registrationStatus": "open", "price": "Free",
     }
@@ -139,9 +139,10 @@ async def test_refresh_keeps_eligible_priority_and_selects_due_reviews_before_ca
         second = await service.refresh_known_events(limit=5)
     finally:
         await service.client.aclose()
-    assert first == second == {"refreshed": 2, "errors": 0, "skipped": 0}
+    assert first == {"refreshed": 2, "errors": 0, "skipped": 0}
+    assert second == {"refreshed": 1, "errors": 0, "skipped": 0}
     detail_requests = [url for url in requested if not url.endswith("robots.txt")]
-    assert detail_requests == [eligible_url, never.canonical_url, eligible_url, due.canonical_url]
+    assert detail_requests == [eligible_url, never.canonical_url, due.canonical_url]
     assert cooling.canonical_url not in requested
     session.expire_all()
     assert session.get(Event, eligible.id).status == "eligible"
@@ -428,7 +429,7 @@ async def test_nvidia_refresh_refetches_configured_feed_and_updates_only_known_i
         "eventId": 5503388, "title": "AI engineering workshop", "type": "Upcoming",
         "liveStartTimeInUTC": int(initial_start.timestamp() * 1000),
         "liveEndTimeInUTC": int((initial_start + timedelta(hours=1)).timestamp() * 1000),
-        "eventAbstract": "<p>Technical AI systems and LLM engineering workshop.</p>",
+        "eventAbstract": "<p>Build and debug an LLM inference pipeline.</p>",
         "mediaType": "Webcast",
     }
     updated_row = {**row, "liveStartTimeInUTC": row["liveStartTimeInUTC"] + 3600000, "liveEndTimeInUTC": row["liveEndTimeInUTC"] + 3600000}
@@ -483,7 +484,7 @@ async def test_nvidia_refresh_requires_verified_feed_identity(
     row = {
         "eventId": 5503388, "title": "AI engineering workshop", "type": "Upcoming",
         "liveStartTimeInUTC": int(future.timestamp() * 1000),
-        "eventAbstract": "Technical AI systems engineering workshop", "mediaType": "Webcast",
+        "eventAbstract": "Build and debug an LLM inference pipeline", "mediaType": "Webcast",
     }
     feed = json.dumps({"data": [row]})
     service, requested = _service(session, config, organizers, definition, feed)
@@ -521,7 +522,7 @@ async def test_nvidia_distinct_ids_with_identical_metadata_survive_discovery_and
     row = {
         "eventId": 5503388, "title": "AI engineering workshop", "type": "Upcoming",
         "liveStartTimeInUTC": int(future.timestamp() * 1000),
-        "eventAbstract": "Technical AI systems engineering workshop", "mediaType": "Webcast",
+        "eventAbstract": "Build and debug an LLM inference pipeline", "mediaType": "Webcast",
     }
     other = {**row, "eventId": 5503389}
     feed = json.dumps({"data": [row, other]})
@@ -548,3 +549,63 @@ async def test_nvidia_distinct_ids_with_identical_metadata_survive_discovery_and
     assert len({source.event_id for source in sources}) == 2
     assert [change.change_type for change in session.exec(select(EventChange)).all()] == ["new_event", "new_event"]
     assert set(requested) == {feed_url, "https://www.nvidia.com/robots.txt"}
+    assert requested.count(feed_url) == 2  # One discovery fetch and one shared refresh fetch.
+
+
+@pytest.mark.asyncio
+async def test_previously_delivered_sold_out_event_can_reopen_on_refresh(session, config, organizers):
+    from eventfinder.models import DigestDelivery, DigestRun
+
+    definition = SourceDefinition(name="microsoft_reactor", adapter="public_page", platform="official",
+                                  url="https://events.microsoft.com/", rate_limit_seconds=0)
+    url = "https://events.microsoft.com/reopening"
+    node = _node(url, "Microsoft Reactor")
+    service, _ = _service(session, config, organizers, definition, _html(node))
+    event, _ = await _seed(service, session, definition, node, url)
+    change = session.exec(select(EventChange).where(EventChange.event_id == event.id)).first()
+    run = DigestRun(digest_date="2026-11-21", status="sent", event_change_ids=[change.id])
+    session.add(run)
+    session.commit()
+    session.refresh(run)
+    session.add(DigestDelivery(digest_run_id=run.id, chunk_index=0, body="sent", sent_at=datetime.now(UTC),
+                               event_change_ids=[change.id]))
+    event.registration_state = "sold_out"
+    event.status = "rejected"
+    session.add(event)
+    session.commit()
+    try:
+        result = await service.refresh_known_events()
+    finally:
+        await service.client.aclose()
+    session.expire_all()
+    assert result["refreshed"] == 1
+    assert session.get(Event, event.id).registration_state == "open"
+
+
+@pytest.mark.asyncio
+async def test_cooling_refresh_origin_does_not_consume_budget(session, config, organizers, monkeypatch):
+    from eventfinder.sources import SourceFetchError
+
+    definition = SourceDefinition(name="microsoft_reactor", adapter="public_page", platform="official",
+                                  url="https://events.microsoft.com/", rate_limit_seconds=0)
+    urls = [f"https://events.microsoft.com/event-{index:02d}" for index in range(51)]
+    nodes = [_node(url, "Microsoft Reactor") for url in urls]
+    for index, node in enumerate(nodes):
+        node["name"] += f" {index:02d}"
+    service, requested = _service(session, config, organizers, definition, _html(*nodes))
+    for node, url in zip(nodes, urls, strict=True):
+        candidate = parse_event_page(_html(node), url, definition.name, platform=definition.platform)[0]
+        await service._persist_candidate(session, candidate)
+
+    def check(url):
+        if url in urls[:50]:
+            raise SourceFetchError("rate limited; source paused", status_code=429)
+
+    monkeypatch.setattr(service.limiter, "check_cooldown", check)
+    try:
+        result = await service.refresh_known_events(limit=1)
+    finally:
+        await service.client.aclose()
+    assert result["refreshed"] == 1
+    assert urls[50] in requested
+    assert not set(urls[:50]).intersection(requested)

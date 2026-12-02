@@ -55,10 +55,10 @@ ENABLED_NEW_SOURCE_NAMES = tuple(
 
 def test_builtin_source_registry_keeps_deferred_contracts_out_of_active_coverage():
     registry = get_sources_registry()
-    assert len(registry.sources) == 38
+    assert len(registry.sources) == 40
     assert {source.name for source in registry.sources}.issuperset(NEW_SOURCE_NAMES)
     enabled_names = {source.name for source in registry.sources if source.enabled}
-    assert len(enabled_names) == 33
+    assert len(enabled_names) == 35
     assert "meetup_bengaluru" not in enabled_names
     assert DEFERRED_SOURCE_NAMES.isdisjoint(enabled_names)
     assert set(ENABLED_NEW_SOURCE_NAMES).issubset(enabled_names)
@@ -185,9 +185,9 @@ def test_source_definition_rejects_an_unknown_iana_timezone():
         )
 
 
-def test_source_definition_defaults_to_ist_and_dayfirst():
+def test_source_definition_does_not_assume_a_timezone_and_defaults_to_dayfirst():
     source = SourceDefinition(name="default_tz", adapter="public_page", url="https://events.example.test/")
-    assert source.source_timezone == "Asia/Kolkata"
+    assert source.source_timezone is None
     assert source.date_dayfirst is True
 
 

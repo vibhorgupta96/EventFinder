@@ -30,11 +30,12 @@ def test_existing_digest_delivery_upgrades_with_unknown_mapping(tmp_path):
     command.upgrade(config, "head")
     with engine.connect() as connection:
         row = connection.execute(text(
-            "SELECT body, attempt_count, event_change_ids FROM digest_deliveries WHERE id = 1"
+            "SELECT body, attempt_count, event_change_ids, outcome, attempt_started_at "
+            "FROM digest_deliveries WHERE id = 1"
         )).one()
-        assert row == ("saved body", 1, None)
+        assert row == ("saved body", 1, None, "unknown", None)
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "0003_discovery_coverage"
+            "0007_calendar_retirement"
         )
 
 
@@ -44,4 +45,4 @@ def test_fresh_database_has_delivery_mapping_column(tmp_path):
     engine = create_engine(f"sqlite:///{path}")
     with engine.connect() as connection:
         columns = {row[1] for row in connection.execute(text("PRAGMA table_info(digest_deliveries)"))}
-    assert "event_change_ids" in columns
+    assert {"event_change_ids", "outcome", "attempt_started_at"} <= columns

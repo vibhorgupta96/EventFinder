@@ -171,7 +171,7 @@ async def test_bangpypers_description_survives_parsing_storage_and_mock_digest(s
     assert candidate.price_text == "The event is free of cos"
     assessment = await assess_candidate(candidate, config, organizers, NeverClassify(), now=NOW)
     assert assessment.status == "eligible"
-    event, _, _ = upsert_candidate(session, candidate, assessment, config)
+    event, _, _ = upsert_candidate(session, candidate, assessment, config, now=NOW)
     assert event.status == "eligible"
     assert event.price_status == "free"
     assert session.exec(select(EventSource)).one().evidence["admission_statement"] == "The event is free of cos"
@@ -504,7 +504,7 @@ def test_event_specific_schema_free_flag(value, expected):
 
 def _saved(session, title="AI Engineering Workshop", price="Free admission"):
     event = Event(canonical_url=f"https://example.test/{title.replace(' ', '-')}", normalized_key=title,
-                  title=title, description="Technical content", starts_at=NOW + timedelta(days=8),
+                  title=title, city="Bengaluru", description="Technical content", starts_at=NOW + timedelta(days=8),
                   price_text=price, price_status="free" if price else "not_stated",
                   ai_provenance={"rationale": "is technical", "provider": "legacy"})
     session.add(event)
@@ -536,15 +536,15 @@ def test_revalidation_holds_legacy_unknown_and_unproven_free_without_deleting_hi
 @pytest.mark.asyncio
 async def test_sparse_observation_preserves_verified_free_but_demotes_legacy_unknown(session, candidate, config, organizers):
     candidate.starts_at = NOW + timedelta(days=8)
-    event, _, _ = upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers, now=NOW))
+    event, _, _ = upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers, now=NOW), now=NOW)
     sparse = candidate.model_copy(deep=True)
     sparse.price_text = None
-    upsert_candidate(session, sparse, await assess_candidate(sparse, config, organizers, now=NOW))
+    upsert_candidate(session, sparse, await assess_candidate(sparse, config, organizers, now=NOW), now=NOW)
     assert event.status == "eligible"
     event.price_text, event.price_status = None, "not_stated"
     session.add(event)
     session.commit()
-    upsert_candidate(session, sparse, await assess_candidate(sparse, config, organizers, now=NOW))
+    upsert_candidate(session, sparse, await assess_candidate(sparse, config, organizers, now=NOW), now=NOW)
     assert event.status == "needs_review"
 
 

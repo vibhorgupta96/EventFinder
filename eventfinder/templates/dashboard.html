@@ -26,17 +26,18 @@
         <label>Source <input name="source" placeholder="Luma, GDG…"></label>
         <button type="submit">Filter</button><button type="reset" class="secondary">Reset</button>
       </form>
-      <section id="filter-results" hidden><h2>Filtered events</h2><div class="cards"></div></section>
+      <section id="filter-results" hidden><h2>Filtered events</h2><p role="status" aria-live="polite"></p><div class="cards"></div><button type="button" hidden>Load more</button></section>
 
       {% for name, events in sections.items() %}
       <section class="event-section">
         <h2>{{ name }} <span>{{ events | length }}</span></h2>
+        <p class="small">Showing up to {{ section_limit }} events. <a class="section-link" href="/api/events?section={{ {'Upcoming': 'upcoming', 'Registration opened': 'opened', 'Online': 'online', 'Bengaluru': 'bengaluru', 'Hackathons': 'hackathons', 'Needs review': 'review'}[name] }}">See all results</a></p>
         {% if events %}
-        <div class="cards">
+        <div class="cards" data-events="{{ events | tojson | forceescape }}">
           {% for event in events %}
           <article class="card">
             <div class="card-top"><p class="type">{{ event.event_type | replace('_', ' ') }}</p><p class="state">{{ event.registration_state | replace('_', ' ') }}</p></div>
-            <h3><a href="{{ event.official_url }}" target="_blank" rel="noopener noreferrer">{{ event.title }}</a></h3>
+            <h3>{% if event.official_url %}<a href="{{ event.official_url }}" target="_blank" rel="noopener noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}</h3>
             {% if event.organizer %}<p class="organizer">{{ event.organizer }}</p>{% endif %}
             <p class="when">{{ event.starts_at_ist or 'Time not stated' }}</p>
             <p>{{ event.venue or event.city or ('Online' if event.format == 'online' else 'Venue not stated') }}</p>
@@ -51,7 +52,7 @@
             {% if event.registration_deadline %}<p class="small">Registration deadline: {{ event.registration_deadline_ist }}</p>{% endif %}
             <p class="small">Why: {{ event.relevance_reason }}</p>
             <p class="small">Sources: {% for source in event.source_urls %}<a href="{{ source }}" target="_blank" rel="noopener noreferrer">{{ loop.index }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
-            <a class="registration" href="{{ event.registration_url or event.official_url }}" target="_blank" rel="noopener noreferrer">View registration ↗</a>
+            {% if event.action_url %}<a class="registration" href="{{ event.action_url }}" target="_blank" rel="noopener noreferrer">{{ event.action_label }} ↗</a>{% endif %}
           </article>
           {% endfor %}
         </div>

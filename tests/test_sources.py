@@ -156,6 +156,7 @@ def test_schema_lifecycle_and_offer_facts_are_extracted(event_status, availabili
 async def test_semantic_price_evidence_marks_paid_events_for_policy(
     platform, price, is_paid, config, organizers
 ):
+    now = datetime(2026, 9, 23, tzinfo=UTC)
     html = f"""<main><h1>AI Workshop</h1><dl>
     <dt>Starts</dt><dd>2026-10-10 10:00 IST</dd>
     <dt>Venue</dt><dd>Bengaluru</dd><dt>Cost</dt><dd>{price}</dd>
@@ -164,11 +165,11 @@ async def test_semantic_price_evidence_marks_paid_events_for_policy(
         html,
         f"https://{platform}.example.test/event",
         f"{platform}_fixture",
-        datetime(2026, 9, 23, tzinfo=UTC),
+        now,
         platform,
     )[0]
     assert candidate.is_explicitly_paid is is_paid
-    assessment = await assess_candidate(candidate, config, organizers)
+    assessment = await assess_candidate(candidate, config, organizers, now=now)
     assert assessment.status == ("rejected" if is_paid else "needs_review" if price == "Nada" else "eligible")
 
 
@@ -211,12 +212,13 @@ async def test_each_schema_offer_is_assessed_without_losing_price_evidence(confi
         "startDate": "2026-10-10T10:00:00+05:30", "location": {"name": "Bengaluru"},
         "offers": offers,
     }
+    now = datetime(2026, 9, 23, tzinfo=UTC)
     html = f"<script type='application/ld+json'>{json.dumps(node)}</script>"
-    candidate = parse_event_page(html, "https://events.example.test/price", "fixture")[0]
+    candidate = parse_event_page(html, "https://events.example.test/price", "fixture", now)[0]
     assert candidate.price_text == price_text
     assert candidate.is_explicitly_paid is is_paid
     assert candidate.evidence.facts["event"]["offers"] == offers
-    assert (await assess_candidate(candidate, config, organizers)).status == ("rejected" if is_paid else "eligible" if price_text else "needs_review")
+    assert (await assess_candidate(candidate, config, organizers, now=now)).status == ("rejected" if is_paid else "eligible" if price_text else "needs_review")
 
 
 @pytest.mark.parametrize(
@@ -312,7 +314,7 @@ def test_nvidia_feed_preserves_upcoming_event_identity_and_raw_facts_without_inf
         assert candidate.canonical_url == f"https://www.nvidia.com/en-us/about-nvidia/webinar-portal/#/webinar/{row['eventId']}"
         assert candidate.starts_at == expected_start
         assert candidate.ends_at == datetime.fromtimestamp(row["liveEndTimeInUTC"] / 1000, UTC)
-        assert candidate.organizer is None
+        assert candidate.organizer == "NVIDIA"
         assert candidate.price_text is None
         assert candidate.is_explicitly_paid is False
         assert candidate.registration_state.value == "unknown"
@@ -1531,3 +1533,77 @@ async def test_search_fetch_hydrates_serper_fallback_results_end_to_end(monkeypa
         )
         result = await source.fetch()
     assert result.candidates[0].canonical_url == "https://events.example.test/platform-fixture"
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_cooldown_survives_limiter_recreation():
+    deadlines = {}
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        first = RequestLimiter()
+        first.cooldown_get = lambda url: deadlines.get("origin", 0)
+        first.cooldown_set = lambda url, deadline: deadlines.update(origin=deadline)
+        with pytest.raises(SourceFetchError):
+            await _request_redirect_checked(client, "https://example.test/one", _safety(), limiter=first)
+        second = RequestLimiter()
+        second.cooldown_get = lambda url: deadlines.get("origin", 0)
+        with pytest.raises(SourceFetchError):
+            await _request_redirect_checked(client, "https://example.test/two", _safety(), limiter=second)
+    assert calls == ["https://example.test/one"]
+
+
+def test_search_response_distinguishes_empty_from_invalid():
+    from eventfinder.sources import _search_result_links
+
+    assert _search_result_links({"organic": []}, ("organic",), "link") == []
+    with pytest.raises(ValueError):
+        _search_result_links({"error": "quota"}, ("organic",), "link")
+    with pytest.raises(ValueError):
+        _search_result_links({"organic": [{"missing": "url"}]}, ("organic",), "link")
+
+
+@pytest.mark.asyncio
+async def test_robots_429_sets_cooldown_without_caching_refusal():
+    calls = []
+    deadlines = {}
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        limiter = RequestLimiter()
+        limiter.cooldown_get = lambda url: deadlines.get("origin", 0)
+        limiter.cooldown_set = lambda url, deadline: deadlines.update(origin=deadline)
+        robots = RobotsPolicy(client, _safety())
+        with pytest.raises(SourceFetchError, match="rate limited"):
+            await robots.allows("https://example.test/event", limiter=limiter)
+        with pytest.raises(SourceFetchError, match="rate limited"):
+            await robots.allows("https://example.test/event", limiter=limiter)
+    assert calls == ["/robots.txt"]
+    assert robots._cache == {}
+
+
+@pytest.mark.asyncio
+async def test_provider_quota_cooldown_survives_new_source(monkeypatch):
+    monkeypatch.setattr("eventfinder.sources.get_settings", lambda: _FakeSearchSettings(serper_api_key="key"))
+    deadlines = {}
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for _ in range(2):
+            source = _search_source(client)
+            source.limiter.cooldown_get = lambda url: deadlines.get(url, 0)
+            source.limiter.cooldown_set = lambda url, deadline: deadlines.update({url: deadline})
+            with pytest.raises(SourceFetchError):
+                await source._fallback_results("query", RuntimeError("ddgs down"))
+    assert calls == ["google.serper.dev"]

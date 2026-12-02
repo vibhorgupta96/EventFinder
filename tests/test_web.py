@@ -14,7 +14,7 @@ from eventfinder.repository import finish_source_run, start_source_run, upsert_c
 from eventfinder.web import create_app
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 
 @pytest.mark.asyncio
@@ -116,7 +116,7 @@ async def test_healthz_returns_200_when_scheduler_and_priority_sources_are_healt
     assert health.json()["status"] == "ok"
 
 
-@pytest.mark.parametrize(("total", "fresh", "expected"), [(10, 1, 503), (10, 5, 200), (11, 5, 503), (11, 6, 200), (1, 1, 200), (0, 0, 503)])
+@pytest.mark.parametrize(("total", "fresh", "expected"), [(10, 1, 503), (10, 5, 200), (11, 5, 503), (11, 6, 200), (1, 1, 200), (0, 0, 200)])
 def test_healthz_requires_priority_source_quorum(tmp_path, monkeypatch, total, fresh, expected):
     definitions = [SourceDefinition(name=f"priority_{index}", adapter="public_page", url=f"https://source{index}.example.test/", priority=True) for index in range(total)]
     monkeypatch.setattr("eventfinder.web.get_sources_registry", lambda: SourcesRegistry(sources=definitions))
@@ -134,7 +134,7 @@ def test_healthz_requires_priority_source_quorum(tmp_path, monkeypatch, total, f
     payload = response.json()
     assert payload["priority_sources_total"] == total
     assert payload["priority_sources_fresh"] == fresh
-    assert payload["priority_sources_required"] == max(1, (total + 1) // 2)
+    assert payload["priority_sources_required"] == (total + 1) // 2
     assert len(payload["priority_sources"]) == total
 
 
@@ -362,4 +362,108 @@ def test_clean_temp_database_is_created_by_alembic_only(tmp_path):
     upgrade_database(database_url)
     app = create_app(database_url=database_url, start_scheduler=False)
     with Session(app.state.engine) as session:
-        assert session.exec(text("SELECT version_num FROM alembic_version")).one()[0] == "0003_discovery_coverage"
+        assert session.exec(text("SELECT version_num FROM alembic_version")).one()[0] == "0007_calendar_retirement"
+
+
+def test_pagination_reaches_tied_events_once(tmp_path):
+    app, _, midnight = _dated_app(tmp_path)
+    with Session(app.state.engine) as session:
+        for number in range(210):
+            session.add(Event(title=f"Tie {number}", canonical_url=f"https://events.example.test/tie/{number}",
+                              normalized_key=f"tie-{number}", starts_at=midnight, status="eligible"))
+        session.commit()
+    with TestClient(app) as client:
+        seen = []
+        offset = 0
+        while offset is not None:
+            payload = client.get('/api/events', params={'offset': offset, 'text': 'Tie'}).json()
+            seen.extend(event['id'] for event in payload['events'])
+            offset = payload['next_offset']
+    assert len(seen) == 210
+    assert len(set(seen)) == 210
+
+
+def test_degraded_health_keeps_success_and_serializes_nested_times(tmp_path, monkeypatch):
+    now = datetime.now(UTC)
+    search = SourceDefinition(name="search", adapter="search",
+                              query="bengaluru ai workshop", allowed_domains=["example.test"], cadence_hours=3, priority=True)
+    database_url = f"sqlite:///{tmp_path / 'health-attempts.sqlite3'}"
+    upgrade_database(database_url)
+    app = create_app(database_url=database_url, start_scheduler=False,
+                     sources_registry=SourcesRegistry(sources=[search]))
+    with Session(app.state.engine) as session:
+        calendar = upsert_calendar(session, url="https://luma.com/builders",
+                                   event_url="https://luma.com/builder-event",
+                                   parent_source=search.name, observed_at=now)
+        mark_calendar_attempt(session, calendar.url, now)
+        session.add(SourceRun(source_name=search.name, started_at=now - timedelta(hours=3),
+                              finished_at=now - timedelta(hours=2),
+                              coverage={"explicit_empty": True, "search_query": search.query}))
+        attempt = SourceRun(source_name=search.name, started_at=now - timedelta(minutes=5))
+        session.add(attempt)
+        session.commit()
+        attempt_id = attempt.id
+    with TestClient(app) as client:
+        response = client.get("/healthz")
+        assert response.status_code == 503
+        body = response.json()
+        assert body["priority_sources_fresh"] == 1
+        assert body["priority_sources"][0]["attempt_state"] == "running"
+        assert body["discovery_coverage"]["calendar_profiles"][0]["last_attempt_at"]
+        monkeypatch.setattr(type(app.state.scheduler), "running", property(lambda self: True))
+        with Session(app.state.engine) as session:
+            finish_source_run(session, session.get(SourceRun, attempt_id), error="unexpected empty page")
+        response = client.get("/healthz")
+        assert response.status_code == 200
+        assert response.json()["priority_sources"][0]["attempt_state"] == "error"
+        with Session(app.state.engine) as session:
+            successful = session.exec(
+                select(SourceRun).where(SourceRun.source_name == search.name, SourceRun.error.is_(None))
+            ).one()
+            successful.finished_at = now - timedelta(hours=7)
+            session.add(successful)
+            session.commit()
+        response = client.get("/healthz")
+        assert response.status_code == 503
+        assert response.json()["priority_sources"][0]["state"] == "stale"
+
+
+def test_opened_section_uses_explicit_date_and_configured_window(tmp_path, config):
+    now = datetime.now(UTC)
+    config = config.model_copy(deep=True)
+    config.policy.registration_opened_days = 3
+    database_url = f"sqlite:///{tmp_path / 'opened.sqlite3'}"
+    upgrade_database(database_url)
+    app = create_app(database_url=database_url, start_scheduler=False, file_config=config)
+    with Session(app.state.engine) as session:
+        for title, opened, observed in [
+            ("Opens tomorrow", now + timedelta(days=1), now - timedelta(days=1)),
+            ("Opened last week", now - timedelta(days=5), None),
+            ("First observed yesterday", None, now - timedelta(days=1)),
+        ]:
+            session.add(Event(title=title, canonical_url=f"https://example.test/{title.replace(' ', '-')}",
+                              normalized_key=title, starts_at=now + timedelta(days=8),
+                              registration_opened_at=opened, first_observed_open_at=observed))
+        session.commit()
+    with TestClient(app) as client:
+        page = client.get("/api/events", params={"section": "opened"}).json()
+    assert [event["title"] for event in page["events"]] == ["First observed yesterday"]
+
+
+def test_legacy_generated_summary_is_not_rendered(tmp_path):
+    now = datetime.now(UTC)
+    database_url = f"sqlite:///{tmp_path / 'summaries.sqlite3'}"
+    upgrade_database(database_url)
+    app = create_app(database_url=database_url, start_scheduler=False)
+    with Session(app.state.engine) as session:
+        session.add(Event(title="AI Engineering Workshop", canonical_url="https://example.test/workshop",
+                          normalized_key="workshop", starts_at=now + timedelta(days=8),
+                          description="An engineering workshop using source evidence.",
+                          concise_summary="Fictional Plaza with Asha Fake, entry ₹999"))
+        session.commit()
+    with TestClient(app) as client:
+        payload = client.get("/api/events").json()
+        dashboard = client.get("/").text
+    assert payload["events"][0]["summary"] == "An engineering workshop using source evidence."
+    assert "Fictional Plaza" not in dashboard
+    assert "An engineering workshop using source evidence." in dashboard

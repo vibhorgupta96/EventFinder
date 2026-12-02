@@ -204,12 +204,12 @@ async def test_stored_paid_status_is_not_overridden_by_fee_setting_only_evidence
     fee_free = _candidate("101")
     seed = fee_free.model_copy(deep=True, update={"price_text": None})
     seed.evidence.facts.pop("admission_evidence")
-    event, _, _ = upsert_candidate(session, seed, await _assessed(seed, config, organizers), config)
+    event, _, _ = upsert_candidate(session, seed, await _assessed(seed, config, organizers), config, now=NOW)
     assert event.status == "needs_review"
     event.price_status = "paid"
     session.add(event)
     session.commit()
-    updated, _, _ = upsert_candidate(session, fee_free, await _assessed(fee_free, config, organizers), config)
+    updated, _, _ = upsert_candidate(session, fee_free, await _assessed(fee_free, config, organizers), config, now=NOW)
     session.refresh(updated)
     assert updated.price_status == "paid"
     assert updated.price_text is None
@@ -222,9 +222,9 @@ async def test_unknown_stored_price_accepts_fee_setting_evidence(session, config
     fee_free = _candidate("101")
     seed = fee_free.model_copy(deep=True, update={"price_text": None})
     seed.evidence.facts.pop("admission_evidence")
-    event, _, _ = upsert_candidate(session, seed, await _assessed(seed, config, organizers), config)
+    event, _, _ = upsert_candidate(session, seed, await _assessed(seed, config, organizers), config, now=NOW)
     assert event.price_status == "not_stated"
-    updated, _, _ = upsert_candidate(session, fee_free, await _assessed(fee_free, config, organizers), config)
+    updated, _, _ = upsert_candidate(session, fee_free, await _assessed(fee_free, config, organizers), config, now=NOW)
     session.refresh(updated)
     assert updated.price_status == "free"
     assert updated.status == "eligible"
@@ -235,12 +235,12 @@ async def test_stored_paid_yields_to_a_stated_free_admission_statement(session, 
     fee_free = _candidate("101")
     seed = fee_free.model_copy(deep=True, update={"price_text": None})
     seed.evidence.facts.pop("admission_evidence")
-    event, _, _ = upsert_candidate(session, seed, await _assessed(seed, config, organizers), config)
+    event, _, _ = upsert_candidate(session, seed, await _assessed(seed, config, organizers), config, now=NOW)
     event.price_status = "paid"
     session.add(event)
     session.commit()
     stated = fee_free.model_copy(deep=True, update={"description": "The event is free of cost."})
-    updated, _, _ = upsert_candidate(session, stated, await _assessed(stated, config, organizers), config)
+    updated, _, _ = upsert_candidate(session, stated, await _assessed(stated, config, organizers), config, now=NOW)
     session.refresh(updated)
     assert updated.price_status == "free"
 

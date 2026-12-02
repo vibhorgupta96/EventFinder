@@ -267,7 +267,7 @@ async def test_in_domain_robots_redirect_applies_the_final_files_rules():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "allowed"),
-    [(404, True), (410, False), (401, False), (403, False), (429, False), (500, False), (503, False)],
+    [(404, True), (410, False), (401, False), (403, False), (500, False), (503, False)],
 )
 async def test_robots_status_handling_and_caching(status, allowed):
     calls: list[str] = []

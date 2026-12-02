@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
-from eventfinder.config import FileConfig, get_file_config
+from eventfinder.config import (
+    FileConfig,
+    OrganizersRegistry,
+    get_file_config,
+    get_organizers_registry,
+)
 from eventfinder.domain import (
     EventCandidate,
+    EventFormat,
     RegistrationState,
     SourceEvidence,
     admission_price_status,
@@ -33,7 +39,12 @@ from eventfinder.models import (
     SourceRun,
     utcnow,
 )
-from eventfinder.policy import Assessment, notification_policy_violation
+from eventfinder.policy import (
+    Assessment,
+    location_allowed,
+    match_organizer,
+    notification_policy_violation,
+)
 from eventfinder.urls import (
     meetup_event_identity_url,
     nvidia_webinar_identity_url,
@@ -70,7 +81,9 @@ def normalized_key(candidate: EventCandidate) -> str:
     title = re.sub(r"[^a-z0-9]+", "", candidate.title.casefold())
     organizer = re.sub(r"[^a-z0-9]+", "", (candidate.organizer or "").casefold())
     starts_at = _as_utc(candidate.starts_at).strftime("%Y%m%d%H%M") if candidate.starts_at else "unknown"
-    venue = re.sub(r"[^a-z0-9]+", "", (candidate.venue or candidate.city or "").casefold())
+    venue = "" if candidate.format == EventFormat.ONLINE else re.sub(
+        r"[^a-z0-9]+", "", (candidate.venue or candidate.city or "").casefold()
+    )
     return ":".join((title, organizer, starts_at, venue, candidate.format.value))
 
 
@@ -78,7 +91,9 @@ def normalized_event_key(event: Event) -> str:
     title = re.sub(r"[^a-z0-9]+", "", event.title.casefold())
     organizer = re.sub(r"[^a-z0-9]+", "", (event.organizer or "").casefold())
     starts_at = _as_utc(event.starts_at).strftime("%Y%m%d%H%M") if event.starts_at else "unknown"
-    venue = re.sub(r"[^a-z0-9]+", "", (event.venue or event.city or "").casefold())
+    venue = "" if event.format == "online" else re.sub(
+        r"[^a-z0-9]+", "", (event.venue or event.city or "").casefold()
+    )
     return ":".join((title, organizer, starts_at, venue, event.format))
 
 
@@ -135,29 +150,44 @@ def _legacy_unverified_free(session: Session, event: Event) -> bool:
 
 
 def event_policy_violation(session: Session, event: Event, config: FileConfig | None = None,
-                           now: datetime | None = None, *, check_time: bool = True) -> tuple[str, str] | None:
+                           now: datetime | None = None, *, check_time: bool = True,
+                           organizers: OrganizersRegistry | None = None) -> tuple[str, str] | None:
     candidate = stored_candidate(event)
-    candidate.evidence.facts["merged_observations"] = [
-        {"facts": source.evidence}
-        for source in session.exec(select(EventSource).where(EventSource.event_id == event.id))
-    ]
+    observations = session.exec(select(EventSource).where(EventSource.event_id == event.id)).all()
+    candidate.evidence.facts["merged_observations"] = [{"facts": source.evidence} for source in observations]
     violation = notification_policy_violation(candidate, config or get_file_config(),
                                               _as_utc(now or utcnow()), check_time=check_time)
     if violation:
         return violation
+    registry = organizers or get_organizers_registry()
+    organizer = match_organizer(candidate, registry)
+    if not location_allowed(candidate, organizer):
+        # A saved profile alone cannot establish organizer trust. Require an
+        # observation that verified this organizer on this same event.
+        verified_profile = any(
+            source.evidence.get("organizer_identity") is not None
+            and (match := match_organizer(
+                candidate.model_copy(update={"source_name": source.source_name}), registry
+            )).name == source.evidence["organizer_identity"]
+            and location_allowed(candidate, match)
+            for source in observations
+        )
+        if not verified_profile:
+            return "rejected", "Not Bengaluru or trusted global online"
     if _legacy_unverified_free(session, event):
         return "needs_review", "Legacy free admission lacks event-specific evidence"
     return None
 
 
 def revalidate_notification_policy(session: Session, config: FileConfig | None = None,
-                                   now: datetime | None = None) -> dict[str, int]:
+                                   now: datetime | None = None, *,
+                                   organizers: OrganizersRegistry | None = None) -> dict[str, int]:
     """Recheck saved facts without fetching sources, classifying, or sending."""
 
     counts = {"checked": 0, "needs_review": 0, "rejected": 0}
     for event in session.exec(select(Event).where(Event.status == "eligible")).all():
         counts["checked"] += 1
-        violation = event_policy_violation(session, event, config, now)
+        violation = event_policy_violation(session, event, config, now, organizers=organizers)
         if not violation:
             if event.price_status != "free":
                 event.price_status = "free"
@@ -175,17 +205,24 @@ def revalidate_notification_policy(session: Session, config: FileConfig | None =
 
 
 def notification_allowed(session: Session, event: Event, change: EventChange,
-                         now: datetime | None = None) -> bool:
+                         now: datetime | None = None, *, config: FileConfig | None = None,
+                         organizers: OrganizersRegistry | None = None) -> bool:
+    now = _as_utc(now or utcnow())
     if (event.registration_state == "sold_out"
             or (change.change_type == "registration_state" and change.new_value == "sold_out")):
         return False
     terminal = event.registration_state in TERMINAL_STATES and change.change_type in {
         "registration_state", "lifecycle"
     }
-    if terminal and not _previously_notified(session, event):
-        return False
-    return (event.status == "eligible" or terminal) and event_policy_violation(
-        session, event, now=now, check_time=not terminal
+    if terminal:
+        if not _previously_notified(session, event):
+            return False
+    else:
+        end = event.ends_at or event.starts_at
+        if event.status != "eligible" or (end and _as_utc(end) < now):
+            return False
+    return event_policy_violation(
+        session, event, config, now, check_time=not terminal, organizers=organizers
     ) is None
 
 
@@ -308,7 +345,8 @@ def _meetup_survivor_rank(event: Event) -> tuple[bool, int, int, int]:
     return (event.status == "eligible", facts, event.score, -(event.id or 0))
 
 
-def find_existing(session: Session, candidate: EventCandidate) -> Event | None:
+def find_existing(session: Session, candidate: EventCandidate, *,
+                  organizers: OrganizersRegistry | None = None) -> Event | None:
     meetup_identity = meetup_event_identity_url(candidate.canonical_url)
     if meetup_identity:
         parsed = urlsplit(meetup_identity)
@@ -323,6 +361,36 @@ def find_existing(session: Session, candidate: EventCandidate) -> Event | None:
     event = session.exec(select(Event).where(Event.canonical_url == candidate.canonical_url)).first()
     if event:
         return event
+    if candidate.format == EventFormat.ONLINE:
+        # Cross-listings can disagree on the host city or use an organizer's
+        # alias. Published clocks can round away seconds; use one UTC minute
+        # while respecting distinct authoritative platform identities.
+        registry = organizers or get_organizers_registry()
+        incoming = match_organizer(candidate, registry)
+        if not candidate.starts_at or not location_allowed(candidate, incoming):
+            return None
+        title = re.sub(r"[^\w]+", "", candidate.title.casefold())
+        minute = candidate.starts_at.replace(second=0, microsecond=0)
+        for other in session.exec(select(Event).where(
+            Event.format == "online", Event.starts_at >= minute, Event.starts_at < minute + timedelta(minutes=1)
+        ).order_by(Event.id)):
+            if re.sub(r"[^\w]+", "", other.title.casefold()) != title:
+                continue
+            first_id = meetup_identity or nvidia_webinar_identity_url(candidate.canonical_url)
+            second_id = meetup_event_identity_url(other.canonical_url) or nvidia_webinar_identity_url(other.canonical_url)
+            if (first_id and second_id and urlsplit(first_id).hostname == urlsplit(second_id).hostname
+                    and first_id != second_id):
+                continue
+            saved = stored_candidate(other)
+            match = match_organizer(saved, registry)
+            if match.explicit_identity and match.name == incoming.name:
+                return other
+            for source in session.exec(select(EventSource).where(EventSource.event_id == other.id)):
+                if source.evidence.get("organizer_identity") == incoming.name:
+                    match = match_organizer(saved.model_copy(update={"source_name": source.source_name}), registry)
+                    if match.explicit_identity and match.name == incoming.name:
+                        return other
+        return None
     event = session.exec(select(Event).where(Event.normalized_key == normalized_key(candidate))).first()
     if event and meetup_identity:
         existing_meetup_identity = meetup_event_identity_url(event.canonical_url)
@@ -366,11 +434,14 @@ def _merge_candidate(
     event: Event,
     candidate: EventCandidate,
     assessment: Assessment,
-    config: FileConfig | None = None,
     *,
+    now: datetime,
     registration_restrictions: tuple[bool, str | None, str | None] = (False, None, None),
 ) -> set[str]:
     previous_state = event.registration_state
+    online_cross_listing = event.format == "online" and not same_event_destination(
+        event.canonical_url, candidate.canonical_url
+    )
     trusted_rejection = assessment.status != "rejected" or _candidate_trust_wins(event, assessment)
     applied_restrictions: set[str] = set()
     # A weaker cross-post cannot establish a previously missing trusted
@@ -397,15 +468,23 @@ def _merge_candidate(
         ("registration_opened_at", candidate.registration_opened_at),
         ("first_observed_open_at", candidate.first_observed_open_at),
     ):
-        if field == "registration_url" and block_new_registration_url:
+        if field == "registration_url" and (
+            block_new_registration_url or (online_cross_listing and event.registration_url)
+        ):
             continue
         _merge_scalar(event, field, value, assessment)
     # Rejected weaker evidence cannot fill policy-sensitive gaps in an
     # accepted event while its lifecycle rejection is deliberately ignored.
     if trusted_rejection:
-        _merge_scalar(event, "starts_at", candidate.starts_at, assessment)
-        _merge_scalar(event, "ends_at", candidate.ends_at, assessment)
-        if not weak_free:
+        if not online_cross_listing:
+            _merge_scalar(event, "starts_at", candidate.starts_at, assessment)
+        if not online_cross_listing or not event.ends_at:
+            _merge_scalar(event, "ends_at", candidate.ends_at, assessment)
+        if (candidate.evidence.facts.get("online_admission_unverified") is True
+                and same_event_destination(event.canonical_url, candidate.canonical_url)
+                and _candidate_trust_wins(event, assessment)):
+            event.price_text, event.price_status = None, "not_stated"
+        elif not weak_free:
             _merge_scalar(event, "price_text", candidate.price_text, assessment)
         _merge_scalar(event, "eligibility_text", candidate.eligibility_text, assessment)
     _merge_scalar(event, "format", candidate.format.value, assessment, RegistrationState.UNKNOWN.value)
@@ -434,8 +513,6 @@ def _merge_candidate(
         applied_restrictions.update({"price_text", "is_explicitly_paid"})
     event.speakers = sorted(set(event.speakers) | set(candidate.speakers))
     event.topics = sorted(set(event.topics) | set(candidate.topics))
-    if assessment.concise_summary:
-        event.concise_summary = assessment.concise_summary
     if assessment.ai_provenance:
         event.ai_provenance = assessment.ai_provenance
     event.organizer_trust = max((event.organizer_trust, assessment.organizer_trust), key=lambda x: TRUST_RANK.get(x, 0))
@@ -448,7 +525,7 @@ def _merge_candidate(
         or event.registration_state in TERMINAL_STATES
     ) and not registration_state_accepted
     visibility_end = event.ends_at or event.starts_at
-    if visibility_end and _as_utc(visibility_end) < utcnow():
+    if visibility_end and _as_utc(visibility_end) < now:
         event.status = "expired"
     elif not state_conflict and trusted_rejection:
         # A sparse re-observation should not demote an already-qualified event
@@ -462,27 +539,19 @@ def _merge_candidate(
             event.status, event.relevance_reason = "rejected", "Explicitly paid admission"
         elif "registration_state" in applied_restrictions and event.registration_state in TERMINAL_STATES:
             event.status, event.relevance_reason = "rejected", f"Registration is {event.registration_state}"
-    event.last_seen_at = utcnow()
-    event.updated_at = utcnow()
+    event.last_seen_at = now
+    event.updated_at = now
     event.normalized_key = normalized_event_key(event)
-    # Evaluate retained facts after a sparse merge. Missing fields still cannot
-    # erase valid evidence, but an old eligible row cannot bypass new gates.
-    retained = stored_candidate(event)
-    if trusted_rejection:
-        retained.evidence = candidate.evidence
-    violation = notification_policy_violation(retained, config or get_file_config(), utcnow())
-    if event.status == "eligible" and violation:
-        event.status, event.relevance_reason = violation
     return applied_restrictions
 
 
-def _new_event(candidate: EventCandidate, assessment: Assessment, config: FileConfig | None = None) -> Event:
+def _new_event(candidate: EventCandidate, assessment: Assessment, now: datetime) -> Event:
     event = Event(canonical_url=candidate.canonical_url, normalized_key=normalized_key(candidate), title=candidate.title)
     event.registration_state = "unknown"
     event.price_status = "not_stated"
     event.organizer_trust = "low"
-    _merge_candidate(event, candidate, assessment, config)
-    event.first_seen_at = utcnow()
+    _merge_candidate(event, candidate, assessment, now=now)
+    event.first_seen_at = now
     return event
 
 
@@ -492,10 +561,13 @@ def _refresh_provenance(
     candidate: EventCandidate,
     assessment: Assessment,
     applied_restrictions: set[str] | None = None,
+    *, organizers: OrganizersRegistry,
 ) -> None:
     assert event.id is not None
-    source = session.exec(select(EventSource).where(EventSource.event_id == event.id, EventSource.source_url == candidate.source_url)).first()
+    source = session.exec(select(EventSource).where(EventSource.event_id == event.id, EventSource.source_url == candidate.source_url, EventSource.source_name == candidate.source_name)).first()
     evidence = {**candidate.evidence.facts, "organizer_trust": assessment.organizer_trust}
+    organizer = match_organizer(candidate, organizers)
+    evidence["organizer_identity"] = organizer.name if organizer.explicit_identity else None
     if source and any(
         fact.get("legacy_unverified_admission") is True
         or (str(fact.get("parser", "")).endswith(":semantic_labels") and "admission_price" not in fact)
@@ -517,7 +589,8 @@ def _refresh_provenance(
         _candidate_trust_wins(event, assessment) or "price_text" in applied_restrictions
     ):
         evidence["admission_price"] = candidate.price_text
-    elif source and source.evidence.get("admission_price"):
+    elif (source and source.evidence.get("admission_price")
+          and candidate.evidence.facts.get("online_admission_unverified") is not True):
         evidence["admission_price"] = source.evidence["admission_price"]
     if assessment.status == "rejected" and not _candidate_trust_wins(event, assessment):
         unmerged = {
@@ -542,19 +615,19 @@ def _refresh_provenance(
 
 
 def upsert_candidate(session: Session, candidate: EventCandidate, assessment: Assessment,
-                     config: FileConfig | None = None) -> tuple[Event | None, list[EventChange], bool]:
+                     config: FileConfig | None = None, *, now: datetime | None = None,
+                     organizers: OrganizersRegistry | None = None) -> tuple[Event | None, list[EventChange], bool]:
     """Persist accepted/reviewed candidates and only existing rejected candidates."""
-    event = find_existing(session, candidate)
+    now = _as_utc(now or utcnow())
+    organizers = organizers or get_organizers_registry()
+    event = find_existing(session, candidate, organizers=organizers)
     if event is None and assessment.status == "rejected":
         return None, [], False
     created = event is None
     applied_restrictions: set[str] = set()
+    old_values = {}
     if event is None:
-        event = _new_event(candidate, assessment, config)
-        session.add(event)
-        session.flush()
-        assert event.id is not None
-        changes = [EventChange(event_id=event.id, change_type="new_event", new_value="qualified")]
+        event = _new_event(candidate, assessment, now)
     else:
         old_values = {field: getattr(event, field) for field in MATERIAL_FIELDS}
         restrictions = (
@@ -563,12 +636,23 @@ def upsert_candidate(session: Session, candidate: EventCandidate, assessment: As
             else (False, None, None)
         )
         applied_restrictions = _merge_candidate(
-            event, candidate, assessment, config, registration_restrictions=restrictions
+            event, candidate, assessment, now=now, registration_restrictions=restrictions
         )
-        session.add(event)
-        session.flush()
-        assert event.id is not None
-        changes = []
+    session.add(event)
+    session.flush()
+    assert event.id is not None
+    _refresh_provenance(session, event, candidate, assessment, applied_restrictions, organizers=organizers)
+    session.flush()
+    if event.status == "eligible":
+        violation = event_policy_violation(session, event, config, now, organizers=organizers)
+        if violation:
+            event.status, event.relevance_reason = violation
+            if violation[1] == "Legacy free admission lacks event-specific evidence":
+                event.price_status = "not_stated"
+    changes = []
+    if created:
+        changes.append(EventChange(event_id=event.id, change_type="new_event", new_value="qualified", observed_at=now))
+    else:
         for field, kind in MATERIAL_FIELDS.items():
             old_value = _text_value(old_values[field])
             new_value = _text_value(getattr(event, field))
@@ -577,9 +661,9 @@ def upsert_candidate(session: Session, candidate: EventCandidate, assessment: As
             ):
                 continue
             changes.append(EventChange(
-                event_id=event.id, change_type=kind, old_value=old_value, new_value=new_value
+                event_id=event.id, change_type=kind, old_value=old_value, new_value=new_value, observed_at=now
             ))
-    _refresh_provenance(session, event, candidate, assessment, applied_restrictions)
+    session.add(event)
     session.add_all(changes)
     session.commit()
     session.refresh(event)
@@ -633,7 +717,8 @@ def _phrase_match(needle: str, haystack: str) -> bool:
     return bool(re.search(rf"(?<!\w){re.escape(needle.casefold())}(?!\w)", haystack.casefold()))
 
 
-def list_events(session: Session, *, text: str | None = None, topic: str | None = None, event_type: str | None = None, event_types: list[str] | None = None, organizer: str | None = None, event_format: str | None = None, registration_state: str | None = None, source: str | None = None, start_after: datetime | None = None, start_before: datetime | None = None, start_before_exclusive: bool = False, opened_after: datetime | None = None, bengaluru_only: bool = False, status: str | None = None, limit: int = 100) -> list[Event]:
+def list_events(session: Session, *, text: str | None = None, topic: str | None = None, event_type: str | None = None, event_types: list[str] | None = None, organizer: str | None = None, event_format: str | None = None, registration_state: str | None = None, source: str | None = None, start_after: datetime | None = None, start_before: datetime | None = None, start_before_exclusive: bool = False, opened_after: datetime | None = None, opened_before: datetime | None = None, bengaluru_only: bool = False, status: str | None = None, limit: int = 100, offset: int = 0, now: datetime | None = None) -> list[Event]:
+    now = _as_utc(now or utcnow())
     statement = select(Event).where(Event.status == (status or "eligible"))
     if text:
         statement = statement.where((Event.title.ilike(f"%{text}%")) | (Event.description.ilike(f"%{text}%")))
@@ -653,61 +738,92 @@ def list_events(session: Session, *, text: str | None = None, topic: str | None 
         bound = _as_utc(start_before)
         statement = statement.where(Event.starts_at < bound if start_before_exclusive else Event.starts_at <= bound)
     if opened_after:
-        # Either column can carry the "registration opened" fact depending on
-        # whether the open transition was explicitly dated or only observed.
-        statement = statement.where(
-            or_(Event.registration_opened_at >= opened_after, Event.first_observed_open_at >= opened_after)
-        )
+        opening = func.coalesce(Event.registration_opened_at, Event.first_observed_open_at)
+        statement = statement.where(opening >= _as_utc(opened_after),
+                                    opening <= _as_utc(opened_before or now))
     if bengaluru_only:
         statement = statement.where(
+            Event.format != "online",
             or_(*(or_(Event.city.ilike(f"%{alias}%"), Event.venue.ilike(f"%{alias}%")) for alias in BENGALURU_ALIASES))
         )
-    events = [
-        event
-        for event in session.exec(statement).all()
-        if not (event.ends_at or event.starts_at) or _as_utc(event.ends_at or event.starts_at) >= utcnow()
-    ]
-    if topic:
-        events = [event for event in events if _phrase_match(topic, " ".join([event.title, event.description or "", *event.topics]))]
+    statement = statement.where(or_(func.coalesce(Event.ends_at, Event.starts_at) == None, func.coalesce(Event.ends_at, Event.starts_at) >= now))  # noqa: E711
     if source:
-        ids = set(session.exec(select(EventSource.event_id).where(EventSource.source_name.ilike(f"%{source}%"))).all())
-        events = [event for event in events if event.id in ids]
-    return sorted(events, key=lambda event: (-event.score, _as_utc(event.starts_at) if event.starts_at else datetime.max.replace(tzinfo=UTC)))[:limit]
+        statement = statement.where(Event.id.in_(select(EventSource.event_id).where(EventSource.source_name.ilike(f"%{source}%"))))
+    statement = statement.order_by(Event.score.desc(), Event.starts_at.asc().nulls_last(), Event.id.asc())
+    if not topic:
+        return list(session.exec(statement.offset(offset).limit(limit)).all())
+    # Phrase matching retains its exact Python semantics while reading bounded batches.
+    matches = []
+    scanned = 0
+    remaining_offset = offset
+    while len(matches) < limit:
+        batch = session.exec(statement.offset(scanned).limit(100)).all()
+        if not batch:
+            break
+        scanned += len(batch)
+        for event in batch:
+            if not _phrase_match(topic, " ".join([event.title, event.description or "", *event.topics])):
+                continue
+            if remaining_offset:
+                remaining_offset -= 1
+            else:
+                matches.append(event)
+                if len(matches) == limit:
+                    break
+    return matches
 
 
 def source_health(session: Session) -> list[dict[str, object]]:
-    latest: dict[str, SourceRun] = {}
-    for run in session.exec(select(SourceRun).order_by(SourceRun.started_at.desc())).all():
-        latest.setdefault(run.source_name, run)
-    return [
-        {
-            "source_name": name,
-            "last_started_at": run.started_at,
-            "last_finished_at": run.finished_at,
-            "status": "error" if run.error else "degraded" if run.fetched_count == 0 else "ok",
-            "error": run.error or ("zero candidates" if run.fetched_count == 0 else None),
-            "fetched_count": run.fetched_count,
-            "accepted_count": run.accepted_count,
-            "coverage": run.coverage or {},
-        }
-        for name, run in sorted(latest.items())
-    ]
+    from sqlalchemy.orm import aliased
+
+    names = select(SourceRun.source_name).distinct().subquery()
+    run = aliased(SourceRun)
+    latest_success = aliased(SourceRun)
+    success = or_(run.fetched_count > 0, run.coverage["explicit_empty"].as_boolean().is_(True))
+    latest_id = (select(run.id).where(run.source_name == names.c.source_name)
+                 .order_by(run.started_at.desc(), run.id.desc()).limit(1).correlate(names).scalar_subquery())
+    success_id = (select(run.id).where(run.source_name == names.c.source_name,
+                                      run.finished_at.is_not(None), run.error.is_(None), success)
+                  .order_by(run.finished_at.desc(), run.id.desc()).limit(1).correlate(names).scalar_subquery())
+    rows = session.exec(
+        select(SourceRun, latest_success).select_from(names)
+        .join(SourceRun, SourceRun.id == latest_id)
+        .outerjoin(latest_success, latest_success.id == success_id)
+        .order_by(names.c.source_name)
+    )
+    result = []
+    for attempt, successful in rows:
+        if attempt.finished_at is None:
+            state, error = "running", None
+        elif attempt.error:
+            state, error = "error", attempt.error
+        elif attempt.fetched_count or attempt.coverage.get("explicit_empty"):
+            state, error = "ok", None
+        else:
+            state, error = "degraded", "zero candidates without explicit empty evidence"
+        result.append({
+            "source_name": attempt.source_name,
+            "last_started_at": _as_utc(attempt.started_at),
+            "last_finished_at": _as_utc(attempt.finished_at) if attempt.finished_at else None,
+            "last_success_at": _as_utc(successful.finished_at) if successful else None,
+            "status": state,
+            "error": error,
+            "fetched_count": attempt.fetched_count,
+            "accepted_count": attempt.accepted_count,
+            "coverage": attempt.coverage or {},
+        })
+    return result
 
 
-def pending_changes(session: Session, now: datetime | None = None) -> list[tuple[EventChange, Event]]:
+def pending_changes(session: Session, now: datetime | None = None, *,
+                    config: FileConfig | None = None,
+                    organizers: OrganizersRegistry | None = None) -> list[tuple[EventChange, Event]]:
+    now = _as_utc(now or utcnow())
     result: list[tuple[EventChange, Event]] = []
-    for change in session.exec(select(EventChange).where(EventChange.digested_at.is_(None)).order_by(EventChange.observed_at)).all():
+    for change in session.exec(select(EventChange).where(EventChange.digested_at.is_(None))
+                               .order_by(EventChange.observed_at)):
         event = session.get(Event, change.event_id)
-        terminal_transition = (
-            event
-            and event.registration_state in TERMINAL_STATES
-            and change.change_type in {"registration_state", "lifecycle"}
-        )
-        visible_eligible = event and event.status == "eligible" and (
-            not (event.ends_at or event.starts_at)
-            or _as_utc(event.ends_at or event.starts_at) >= _as_utc(now or utcnow())
-        )
-        if (visible_eligible or terminal_transition) and notification_allowed(session, event, change, now):
+        if event and notification_allowed(session, event, change, now, config=config, organizers=organizers):
             result.append((change, event))
     return result
 

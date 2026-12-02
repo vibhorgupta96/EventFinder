@@ -15,6 +15,7 @@ from eventfinder.domain import (
     EventType,
     RegistrationState,
     candidate_admission_status,
+    event_facts_match,
     observation_facts,
 )
 
@@ -32,18 +33,60 @@ EXCLUDED_TERMS = (
 # rather than the event's subject. Apply them to event titles, not every line
 # of event-page prose; explicit founder networking formats remain excluded.
 PURPOSE_SENSITIVE_EXCLUSIONS = {"product management", "product meetup", "founder", "sales"}
-INELIGIBLE_TERMS = (
-    "students only",
-    "student-only",
-    "employees only",
-    "employee-only",
-    "members only",
-    "members-only",
-    "invite only",
-    "private event",
+AUDIENCE_RESTRICTION = (
+    r"\b(?:students?|employees?|members?|invite(?:d|s)?)[ -]only\b|"
+    r"\bprivate event\b|"
+    r"\b(?:limited|restricted|exclusive) to (?:current )?(?:students?|employees?|members?)\b|"
+    r"\bonly (?:open |available )?to (?:current )?(?:students?|employees?|members?)\b|"
+    r"\b(?:current )?(?:students?|employees?|members?) only\b"
+)
+POSSIBLE_AUDIENCE_RESTRICTION = (
+    r"\b(?:priorit(?:y|ized)|preference|reserved (?:seats|spots))\b"
+    r".{0,45}\b(?:students?|employees?|members?)\b"
 )
 APPROVAL_TERMS = ("approval required", "application review", "subject to approval", "apply to attend")
 BENGALURU_PATTERN = re.compile(r"\b(?:bengaluru|bangalore|blr)\b", re.IGNORECASE)
+
+
+# Online supply is broad. Require an engineering subject and actual work or
+# a specific agenda; generic topic and event-type labels are too cheap.
+ONLINE_SUBJECT = re.compile(
+    r"\b(?:AI agents?|LLMs?|machine learning|neural networks?|inference|APIs?|"
+    r"distributed systems?|databases?|storage|networking|Kubernetes|Crossplane|containers?|"
+    r"Linux|Rust|Go modules?|Python|JavaScript|TypeScript|Java|SQL|WebAssembly|"
+    r"OpenTelemetry|observability|cryptography|security polic(?:y|ies)|GitOps|ScyllaDB|"
+    r"CI/CD|[\w-]+ protocols?|[\w-]+ internals?)\b", re.I
+)
+ONLINE_ACTION = re.compile(
+    r"\b(?:implement(?:ing)?|build(?:ing)?|debug(?:ging)?|troubleshoot(?:ing)?|"
+    r"instrument(?:ing)?|deploy(?:ing)?|configur(?:e|ing)|investigat(?:e|ing)|"
+    r"profil(?:e|ing)|optimi[sz](?:e|ing)|query(?:ing)?|design(?:ing)?|"
+    r"model(?:ing)?|walk(?:s|ing)?[ -]?through)\s+"
+    r"(?!(?:[\w-]+\s+){0,2}(?:skills?|confidence|knowledge|experience|understanding)\b)"
+    r"(?:(?:an?|the|your)\s+)?(?!(?:an?|the|your|solutions?|and|or|with)\b)[\w-]+", re.I
+)
+ONLINE_ASPECT = re.compile(
+    r"\b(?:internals?|architecture|failure modes?|source code|live coding|data modeling)\b", re.I
+)
+RECORDING_ONLY = (
+    r"\b(?:on[ -]demand|recording(?:s)? only|recorded (?:workshop|webinar|talk|session)|replay only|self[ -]paced|"
+    r"pre[ -]recorded|watch anytime|watch (?:the )?(?:replay|recording))\b"
+)
+ONLINE_PROMOTION = (
+    r"\b(?:(?:sales|executive|product) (?:briefing|pitch|showcase)|"
+    r"AI transformation|product (?:roadmap|launch|overview)|why (?:choose|buy))\b"
+)
+RESIDENCY_SCOPE = re.compile(
+    r"\b(?:(?:only (?:open |available )?to|(?:open|limited|restricted|exclusive|available) to|only for) "
+    r"(?:(?:legal|current) )?(?:(?:residents?|citizens?) (?:of|in)|"
+    r"(?:people|attendees|participants) (?:based|located|residing) in)\s+(?P<place>[^.!?;\n]+)|"
+    r"(?:^|\b(?:you|attendees|participants|registrants|applicants) )"
+    r"(?:must|are required to) (?:reside|live|be based|be located) in\s+(?P<required>[^.!?;\n]+)|"
+    r"(?P<prefix>[\w .,&/’-]{2,65}?)\s+(?:residents?|citizens?)\s+only\b)", re.I,
+)
+INDIA_ACCESS = re.compile(
+    r"\b(?:India|Indian|global(?:ly)?|worldwide|everywhere|APAC|Asia(?:[ -]Pacific)?)\b", re.I
+)
 
 
 @dataclass(frozen=True)
@@ -61,7 +104,6 @@ class Assessment:
     score: int
     approval_required: bool
     organizer_trust: str
-    concise_summary: str | None = None
     ai_provenance: dict[str, str] | None = None
 
 
@@ -73,6 +115,7 @@ def match_organizer(candidate: EventCandidate, registry: OrganizersRegistry) -> 
     for organizer in registry.organizers:
         aliases = [organizer.name, *organizer.aliases]
         matches_alias = any(
+            organizer_text.strip() == alias.casefold() if candidate.format == EventFormat.ONLINE else
             re.search(rf"(?<!\w){re.escape(alias.casefold())}(?!\w)", organizer_text)
             for alias in aliases
         )
@@ -112,7 +155,7 @@ def match_organizer(candidate: EventCandidate, registry: OrganizersRegistry) -> 
             hostname == domain.casefold() or hostname.endswith(f".{domain.casefold()}")
             for domain in organizer.domains
         )
-        if owned_domain_match:
+        if owned_domain_match and candidate.format != EventFormat.ONLINE:
             return OrganizerMatch(organizer.name, organizer.trust, organizer.online_allowed, True)
     return alias_match or profile_match or OrganizerMatch(None, "low", False, False)
 
@@ -229,9 +272,84 @@ def _technical_founder_audience_title(title: str) -> bool:
     return bool(technical_build and founder_audience and not social_format)
 
 
+def _audience_violation(candidate: EventCandidate) -> tuple[str, str] | None:
+    fields = (candidate.title, candidate.eligibility_text, candidate.description)
+    clauses = [
+        clause for field in fields if field
+        for clause in re.split(r"[.!?;\n]|\b(?:but|however|yet)\b", field.casefold())
+    ]
+
+    def assert_restriction(pattern: str) -> bool:
+        return any(
+            not re.search(r"\b(?:not|never|isn't|aren't)\s+(?:(?:a|an|strictly)\s+)?$", clause[:match.start()])
+            for clause in clauses for match in re.finditer(pattern, clause)
+        )
+
+    if assert_restriction(AUDIENCE_RESTRICTION):
+        return "rejected", "Explicitly incompatible eligibility"
+    if assert_restriction(POSSIBLE_AUDIENCE_RESTRICTION):
+        return "needs_review", "Unclear audience restrictions"
+    return None
+
+
+def _online_violation(candidate: EventCandidate) -> tuple[str, str] | None:
+    title = candidate.title
+    description = candidate.description or ""
+    if (re.search(RECORDING_ONLY, title, re.I)
+            or _has_affirmative_event_purpose(description.casefold(),
+                r"\b(?:this (?:event|session|webinar) is (?:an? )?(?:on[ -]demand|pre[ -]recorded|"
+                r"recording|replay)|no live (?:session|event)|available (?:only )?on[ -]demand)\b")):
+        return "rejected", "Recording or self-paced material"
+    if re.search(ONLINE_PROMOTION, title, re.I) or _has_affirmative_event_purpose(
+        description.casefold(), ONLINE_PROMOTION
+    ):
+        return "rejected", "Promotional online event"
+    restrictions = "\n".join(filter(None, (title, candidate.eligibility_text, description)))
+    for clause in re.split(r"(?<=[.!?])\s+|[;\n]", restrictions):
+        clause = clause.strip()
+        # A residency rule attached to a prize doesn't restrict attendance.
+        if re.search(r"\b(?:giveaway|prizes?|swag|sweepstakes|raffle)\b", clause, re.I) and not re.search(
+            r"\b(?:to attend|attendance|to register|registration)\b", clause, re.I
+        ):
+            continue
+        if re.search(
+            r"\b(?:not (?:available|open) (?:in|to) India|excluding India|"
+            r"(?:residency|residents?) outside (?:of )?India)\b", clause, re.I
+        ):
+            return "rejected", "Online attendance excludes India"
+        for restriction in RESIDENCY_SCOPE.finditer(clause):
+            scope = restriction.group("place") or restriction.group("required") or restriction.group("prefix")
+            if not INDIA_ACCESS.search(scope) and not re.search(r"\bnot\b", scope, re.I):
+                return "rejected", "Online attendance excludes India"
+    facts = [observation for observation in observation_facts(candidate.evidence.facts)
+             if event_facts_match(candidate, observation)]
+    if any(observation.get("ambiguous_online_occurrences") is True for observation in facts):
+        return "needs_review", "Multiple online occurrences share one event link"
+    if not candidate.starts_at or not any(
+        fact.get("online_start") == candidate.starts_at.isoformat() for fact in facts
+    ):
+        return "needs_review", "Online attendance and start time are not verified"
+    clauses = [title, *re.split(r"(?<=[.!?])\s+|[;\n]", description)]
+    if not any(ONLINE_SUBJECT.search(clause) and (
+        ONLINE_ACTION.search(clause) or ONLINE_ASPECT.search(clause)
+    ) for clause in clauses):
+        return "needs_review", "Online agenda lacks a concrete engineering subject or activity"
+    return None
+
+
 def _ineligible(candidate: EventCandidate) -> bool:
-    text = " ".join(filter(None, [candidate.eligibility_text, candidate.description])).lower()
-    return any(term in text for term in INELIGIBLE_TERMS)
+    return _audience_violation(candidate) is not None
+
+
+def location_allowed(candidate: EventCandidate, organizer: OrganizerMatch) -> bool:
+    if candidate.format == EventFormat.ONLINE:
+        return organizer.online_allowed and organizer.explicit_identity
+    return is_bengaluru(candidate)
+
+
+def _recently_opened(candidate: EventCandidate, now: datetime, days: int) -> bool:
+    opened = candidate.registration_opened_at or candidate.first_observed_open_at
+    return opened is not None and now - timedelta(days=days) <= opened <= now
 
 
 def _approval_required(candidate: EventCandidate) -> bool:
@@ -252,17 +370,14 @@ def _within_window(candidate: EventCandidate, config: FileConfig, now: datetime)
         return False
     if starts_at <= now + timedelta(days=config.policy.near_future_days):
         return True
-    observed_open = candidate.registration_opened_at or candidate.first_observed_open_at
-    recently_opened = observed_open and observed_open >= now - timedelta(
-        days=config.policy.registration_opened_days
-    )
+    recently_opened = _recently_opened(candidate, now, config.policy.registration_opened_days)
     return bool(
         recently_opened
         and starts_at <= now + timedelta(days=config.policy.newly_opened_extended_days)
     )
 
 
-def _score(candidate: EventCandidate, organizer: OrganizerMatch, now: datetime, topic_match: bool) -> int:
+def _score(candidate: EventCandidate, organizer: OrganizerMatch, now: datetime, topic_match: bool, opened_days: int) -> int:
     score = 0
     if topic_match:
         score += 3
@@ -272,10 +387,10 @@ def _score(candidate: EventCandidate, organizer: OrganizerMatch, now: datetime, 
         score += 2
     elif organizer.trust == "medium":
         score += 1
-    if is_bengaluru(candidate):
-        score += 2
-    elif candidate.format == EventFormat.ONLINE:
+    if candidate.format == EventFormat.ONLINE:
         score += 1
+    elif is_bengaluru(candidate):
+        score += 2
     if candidate.registration_state == RegistrationState.OPEN:
         score += 2
     elif candidate.registration_state == RegistrationState.WAITLIST:
@@ -284,8 +399,7 @@ def _score(candidate: EventCandidate, organizer: OrganizerMatch, now: datetime, 
         score += 1
     if candidate.registration_deadline and now <= candidate.registration_deadline <= now + timedelta(days=7):
         score += 2
-    observed_open = candidate.registration_opened_at or candidate.first_observed_open_at
-    if observed_open and observed_open >= now - timedelta(days=7):
+    if _recently_opened(candidate, now, opened_days):
         score += 1
     return score
 
@@ -302,6 +416,8 @@ async def assess_candidate(
     now = now or datetime.now(UTC)
     organizer = match_organizer(candidate, organizers)
     violation = notification_policy_violation(candidate, config, now, check_time=False)
+    if (not violation or violation[0] != "rejected") and candidate.format == EventFormat.ONLINE and not location_allowed(candidate, organizer):
+        return Assessment("rejected", "Not Bengaluru or trusted global online", 0, False, organizer.trust)
     if violation:
         return Assessment(*violation, 0, _approval_required(candidate), organizer.trust)
     if candidate.registration_state in {
@@ -315,21 +431,11 @@ async def assess_candidate(
         return Assessment("needs_review", "Registration deadline has passed", 0, False, organizer.trust)
     if not _within_window(candidate, config, now):
         return Assessment("needs_review", "Missing or out-of-window start time", 0, False, organizer.trust)
-    location_ok = is_bengaluru(candidate)
-    online_ok = (
-        candidate.format == EventFormat.ONLINE
-        and organizer.online_allowed
-        and organizer.explicit_identity
-    )
-    hybrid_ok = candidate.format == EventFormat.HYBRID and (
-        location_ok or (organizer.online_allowed and organizer.explicit_identity)
-    )
-    if not (location_ok or online_ok or hybrid_ok):
+    if not location_allowed(candidate, organizer):
         return Assessment("rejected", "Not Bengaluru or trusted global online", 0, False, organizer.trust)
 
-    topic_match = _topic_match(candidate, config)
+    topic_match = candidate.format == EventFormat.ONLINE or _topic_match(candidate, config)
     ambiguous = not topic_match or candidate.event_type == EventType.UNKNOWN
-    summary: str | None = None
     ai_provenance: dict[str, str] | None = None
     if ambiguous:
         if classifier is None:
@@ -354,23 +460,28 @@ async def assess_candidate(
             return Assessment("rejected", "AI classification rejected ambiguous candidate", 0, False, organizer.trust)
         if candidate.event_type == EventType.UNKNOWN:
             candidate.event_type = classification.event_type
-        candidate.topics = sorted(set(candidate.topics + classification.topics))
+        source_text = f"{candidate.title} {candidate.description or ''}".casefold()
+        supported = {term.casefold(): term for term in config.topics.get("include", [])}
+        grounded = {term.casefold(): term for term in candidate.topics}
+        for term in classification.topics:
+            key = term.strip().casefold()
+            if key and re.search(rf"(?<!\w){re.escape(key)}(?!\w)", source_text):
+                grounded.setdefault(key, supported.get(key, term.strip()))
+        candidate.topics = sorted(grounded.values())
         topic_match = True
-        summary = classification.concise_summary
         ai_provenance = {
             key: value
             for key, value in {
                 "provider": classification.provider,
                 "model": classification.model,
-                "rationale": classification.rationale,
             }.items()
             if value
         }
 
-    score = _score(candidate, organizer, now, topic_match)
+    score = _score(candidate, organizer, now, topic_match, config.policy.registration_opened_days)
     if score < config.ranking.minimum_score:
-        return Assessment("needs_review", "Below deterministic ranking threshold", score, _approval_required(candidate), organizer.trust, summary, ai_provenance)
-    return Assessment("eligible", "Technical event matching location and time policy", score, _approval_required(candidate), organizer.trust, summary, ai_provenance)
+        return Assessment("needs_review", "Below deterministic ranking threshold", score, _approval_required(candidate), organizer.trust, ai_provenance=ai_provenance)
+    return Assessment("eligible", "Technical event matching location and time policy", score, _approval_required(candidate), organizer.trust, ai_provenance=ai_provenance)
 
 
 def notification_policy_violation(
@@ -383,10 +494,15 @@ def notification_policy_violation(
         return "rejected", "Explicitly paid admission"
     if _excluded(candidate, config):
         return "rejected", "Excluded event category"
-    if _ineligible(candidate):
-        return "rejected", "Explicitly incompatible eligibility"
+    if audience := _audience_violation(candidate):
+        return audience
+    online = _online_violation(candidate) if candidate.format == EventFormat.ONLINE else None
+    if online and online[0] == "rejected":
+        return online
     if admission != "free":
         return "needs_review", "Free admission is not verified"
+    if online:
+        return online
     if check_time and not _within_window(candidate, config, now):
         return "needs_review", "Missing or out-of-window start time"
     if check_time and candidate.registration_deadline and candidate.registration_deadline < now:

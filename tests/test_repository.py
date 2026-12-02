@@ -385,6 +385,8 @@ async def test_lower_trust_rejection_preserves_eligible_event_and_provenance(
 ):
     candidate.price_text = initial_price
     candidate.format = EventFormat.ONLINE
+    candidate.description = "Build and debug an LLM inference pipeline."
+    candidate.evidence.facts["online_start"] = candidate.starts_at.isoformat()
     candidate.city = None
     candidate.venue = None
     event, _, _ = upsert_candidate(session, candidate, await assess_candidate(candidate, config, organizers))
@@ -673,3 +675,38 @@ async def test_schedule_merge_recomputes_normalized_dedupe_key(session, candidat
     assert updated is not None
     assert updated.normalized_key == normalized_event_key(updated)
     assert updated.normalized_key != prior
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted_first", [False, True])
+async def test_same_url_keeps_independent_observations_without_weak_overwrite(
+    session, candidate, config, organizers, trusted_first
+):
+    now = datetime(2027, 3, 12, 5, tzinfo=UTC)
+    trusted = candidate.model_copy(deep=True)
+    trusted.canonical_url = trusted.source_url = "https://ocgroups.dev/events/details/shared"
+    trusted.organizer = "Cloud Native Computing Foundation"
+    trusted.source_name = "cncf_bengaluru"
+    trusted.description = "Technical AI workshop: verified agenda."
+    trusted.starts_at = now + timedelta(days=8)
+    trusted.evidence = SourceEvidence(source_name=trusted.source_name, source_url=trusted.source_url,
+                                      raw_id="chapter", observed_at=now)
+    weak = trusted.model_copy(deep=True)
+    weak.source_name = "general_listing"
+    weak.description = "Technical AI workshop: unverified agenda."
+    weak.evidence = SourceEvidence(source_name=weak.source_name, source_url=weak.source_url,
+                                   raw_id="cross-post", observed_at=now)
+    for observation in ([trusted, weak] if trusted_first else [weak, trusted]):
+        assessment = await assess_candidate(observation, config, organizers, now=now)
+        event, _, _ = upsert_candidate(session, observation, assessment, config, now=now, organizers=organizers)
+    assert event.description == trusted.description
+    assert event.source_urls == [trusted.source_url]
+    assert [event.id] == [item.id for item in list_events(session, source=trusted.source_name)]
+    assert [event.id] == [item.id for item in list_events(session, source=weak.source_name)]
+    weak.evidence.raw_id = "new-cross-post"
+    later = now + timedelta(hours=1)
+    weak.evidence.observed_at = later
+    assessment = await assess_candidate(weak, config, organizers, now=later)
+    upsert_candidate(session, weak, assessment, config, now=later, organizers=organizers)
+    observations = {row.source_name: row.raw_id for row in session.exec(select(EventSource))}
+    assert observations == {trusted.source_name: "chapter", weak.source_name: "new-cross-post"}

@@ -55,7 +55,8 @@ make stop
 
 - Includes technical/AI/developer talks, workshops, practitioner conferences, hackathons, buildathons, and engineering competitions.
 - Allows events up to 60 days ahead; it allows up to 180 days only when registration opened in the last seven days.
-- Allows Bengaluru/Bangalore in-person or hybrid events, plus online events from organizers marked as trusted and online-enabled in `config/organizers.yaml`.
+- Keeps Bengaluru/Bangalore in-person and hybrid coverage. An online event can be hosted anywhere, but it needs a verified organizer with `online_allowed` in `config/organizers.yaml`, explicit remote attendance, and a scheduled clock time with an event offset, event timezone, or documented source timezone. A host's city and the time of day in India do not affect online eligibility.
+- Online sessions must have free admission and an agenda with a concrete engineering subject and activity, such as debugging telemetry across services or modeling data in a hands-on lab. Recordings, promotional briefings, and events explicitly unavailable to attendees in India are excluded. Incomplete time, price, or agenda evidence stays in `Needs review`.
 - Notifications require source evidence of free admission. Unknown prices stay in `Needs review`; incidental free Wi-Fi, discounts or exam offers do not verify admission. Mixed free/paid admission is rejected. For Meetup events, an explicitly empty public fee setting on a non-network event is recorded as `No Meetup fee` and counts as free evidence; a listed Meetup fee, a price or required charge in the event description, or a previously stored paid status always wins, any payment wording or currency amount in the title or description withholds the fee-setting evidence, and a missing fee field stays unverified.
 - Rejects student-only, employee-only, private, product/founder/pitch/sales/career events, social-only mixers and certification/exam/credential promotions. An incidental speaker credential does not exclude a substantive technical talk.
 - A past-start series lasting more than 14 days needs an actual upcoming occurrence; short ongoing multi-day events remain allowed. Stored rows and unsent retries are checked against these rules before delivery, preserving sent history.
@@ -67,6 +68,12 @@ make stop
 - `config/sources.yaml` lists public, unauthenticated source adapters, their per-source cadence/rate limit, optional bounded listing-to-detail rules, and display-only registration-link domains.
 - `config/organizers.yaml` controls trust and global-online eligibility.
 - `.env` is ignored and is EventFinder-specific; do not copy values from another project.
+
+Choose **Online** on the dashboard or use the format filter to find remote
+sessions. Cards show the start in IST, the organizer, the event's subject
+and a public link. An online card with a host city still appears as **Online**.
+The Telegram digest keeps room for both online and local events when both
+are selectable and the cap permits, while prioritizing meaningful updates.
 
 The read-only interfaces are:
 
@@ -95,7 +102,7 @@ The remaining curated sources use public HTML, JSON feeds, JSON-LD, and OpenGrap
 
 Open Source India, Salesforce Developer Events, Docker Events, and Red Hat Summit Connect remain vetted but disabled source definitions: their current public pages do not expose a stable, bounded event-detail contract. They are deliberately excluded from active coverage until that changes, rather than treating arbitrary provider links or page prose as event facts.
 
-Listing-to-detail hydration is opt-in per source, uses only configured selectors/path prefixes, de-duplicates links, and has a small per-source cap. Every listing and detail request goes through the same URL/DNS safety, configured redirect boundary, robots, rate-limit, access-denial, and CAPTCHA checks. Registration links are shown only when they pass URL safety and the source's separate registration-domain allowlist; opted-in search sources may also fetch explicitly identified canonical HTTPS Luma registration event pages for corroboration, subject to their configured cap, exact-host restrictions, and the same safety checks. A source failure is recorded individually, so a 403, CAPTCHA, 429, or markup change does not stop other sources; a 429 pauses the source rather than retrying it aggressively. Robots rules follow RFC 9309: every group naming the `EventFinder` product token (otherwise every `*` group) is merged, `*`/`$` wildcards apply, the longest matching rule wins and Allow wins ties, and Crawl-delay can only slow a source. A missing robots.txt (404) allows crawling; other errors, or a robots redirect outside the source's domains, fail closed.
+Listing-to-detail hydration is opt-in per source, uses only configured selectors/path prefixes, de-duplicates links, and has a small per-source cap. Every listing and detail request goes through the same URL/DNS safety, configured redirect boundary, robots, rate-limit, access-denial, and CAPTCHA checks. Registration links are shown only when they pass URL safety and the source's separate registration-domain allowlist; opted-in search sources may also fetch explicitly identified canonical HTTPS Luma registration event pages for corroboration, subject to their configured cap, exact-host restrictions, and the same safety checks. A source failure is recorded individually, so a 403, CAPTCHA, 429, or markup change does not stop other sources; a 429 pauses requests to the affected origin until its retry deadline, even across a restart. Provider quotas pause only the affected provider. Robots rules follow RFC 9309: every group naming the `EventFinder` product token (otherwise every `*` group) is merged, `*`/`$` wildcards apply, the longest matching rule wins and Allow wins ties, and Crawl-delay can only slow a source. A missing robots.txt (404) allows crawling; other errors, or a robots redirect outside the source's domains, fail closed.
 
 Known-event refreshes retain the originating source's timezone, date convention,
 domain boundaries, and verified organizer attribution. They update only the
@@ -113,7 +120,9 @@ sidebar prices do not.
 NVIDIA webinars use the public JSON feed linked by NVIDIA's portal script and
 the portal's published event routes. Feed timestamps and descriptions remain
 source evidence; an upcoming listing does not establish a free price or open
-registration. Refresh reads the feed and updates only the matching known event.
+registration. Refresh reads the feed and updates only the matching known event. The
+[CNCF Online Programs and ScyllaDB University LIVE pilot notes](docs/online-event-expansion-validation.md)
+describe the source boundaries, fixture comparison, and rollout checks.
 
 Both the service and live smoke checks pin public-source connections to validated
 public IP addresses. A network that resolves a source to a non-public address
@@ -126,6 +135,16 @@ are never included in notifications, including updates and saved retries.
 Cancellation, closure, and postponement updates remain available after a previous
 successful notification for the event; a record held in review cannot produce
 its first notification after registration closes.
+
+If Telegram accepts a message but its confirmation is lost, the affected chunk
+is withheld from automatic retries and later digests. This avoids duplicates,
+but the message may remain undelivered. The read-only delivery diagnostics
+identify the chunk and attempt time without exposing credentials or chat IDs.
+To reconcile one, stop the service first, check the Telegram chat independently,
+and use the delivery ID with `python -m eventfinder.reconcile_telegram ID
+--confirmed` if it arrived, or `--not-delivered` only if non-delivery is certain.
+Restart the service afterwards; recovery rechecks eligibility before any retry.
+Leave the record uncertain if its outcome cannot be established.
 
 ## Verification
 
@@ -150,3 +169,14 @@ uv run python -m eventfinder.live_smoke --max-sources 2 --source google_develope
 It uses a separate temporary SQLite database, starts no scheduler or Telegram client,
 and records robots, access, rate-limit, timeout, and zero-result outcomes as source
 observations. A requested name must be enabled and cannot exceed `--max-sources`.
+
+For an upgrade of an existing installation, first stop the service and use
+SQLite's backup command against the configured database, for example
+`sqlite3 "$eventfinder_db" ".backup '/path/to/eventfinder-before-upgrade.sqlite3'"`.
+Verify a restored copy with `PRAGMA integrity_check;` and test the migration on
+that copy before upgrading the installed database. Keep the backup with the
+previous binary if rollback is needed. Older binaries cannot safely interpret
+uncertain Telegram attempts or silent daily completions, and rolling back to
+the old source key cannot preserve multiple observations of the same URL.
+Before restoring any backup, reconcile messages sent since it was taken so
+those changes are not announced twice.

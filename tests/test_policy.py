@@ -61,6 +61,8 @@ async def test_trusted_global_online_is_allowed(candidate, config, organizers):
     candidate.city = "New York"
     candidate.venue = None
     candidate.format = EventFormat.ONLINE
+    candidate.description = "Build and debug an LLM inference pipeline."
+    candidate.evidence.facts["online_start"] = candidate.starts_at.isoformat()
     candidate.organizer = "Microsoft Reactor"
     candidate.canonical_url = "https://developer.microsoft.com/en-us/reactor/events/example"
     assert (await assess_candidate(candidate, config, organizers)).status == "eligible"
@@ -71,6 +73,8 @@ async def test_untrusted_global_online_is_rejected(candidate, config, organizers
     candidate.city = "New York"
     candidate.venue = None
     candidate.format = EventFormat.ONLINE
+    candidate.description = "Build and debug an LLM inference pipeline."
+    candidate.evidence.facts["online_start"] = candidate.starts_at.isoformat()
     candidate.organizer = "Unknown Organizer"
     assert (await assess_candidate(candidate, config, organizers)).status == "rejected"
 
@@ -82,6 +86,8 @@ async def test_source_profile_alone_cannot_make_transport_hosted_online_event_tr
     candidate.city = "New York"
     candidate.venue = None
     candidate.format = EventFormat.ONLINE
+    candidate.description = "Build and debug an LLM inference pipeline."
+    candidate.evidence.facts["online_start"] = candidate.starts_at.isoformat()
     candidate.source_name = "cncf_bengaluru"
     candidate.canonical_url = "https://ocgroups.dev/events/details/example"
     candidate.organizer = None
@@ -113,6 +119,8 @@ async def test_alias_on_multi_tenant_event_page_does_not_verify_online_identity(
     candidate.city = "New York"
     candidate.venue = None
     candidate.format = EventFormat.ONLINE
+    candidate.description = "Build and debug an LLM inference pipeline."
+    candidate.evidence.facts["online_start"] = candidate.starts_at.isoformat()
     candidate.canonical_url = canonical_url
     candidate.source_name = source_name
     candidate.organizer = "CNCF"
@@ -244,3 +252,83 @@ async def test_assess_candidate_newly_opened_extension_boundary(candidate, confi
     assessment = await assess_candidate(candidate, config, organizers, now=now)
     assert assessment.status == "needs_review"
     assert assessment.reason == "Missing or out-of-window start time"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_format,city,trusted,expected", [
+    (EventFormat.IN_PERSON, "Bengaluru", False, "eligible"),
+    (EventFormat.HYBRID, "Bengaluru", False, "eligible"),
+    (EventFormat.HYBRID, "New York", True, "rejected"),
+    (EventFormat.ONLINE, "Bengaluru", False, "rejected"),
+    (EventFormat.ONLINE, None, False, "rejected"),
+    (EventFormat.ONLINE, "Bengaluru", True, "eligible"),
+    (EventFormat.ONLINE, None, True, "eligible"),
+])
+async def test_format_controls_location_policy(candidate, config, organizers, event_format, city, trusted, expected):
+    now = datetime(2027, 2, 14, 18, 30, tzinfo=UTC)
+    candidate.starts_at = now + timedelta(days=8)
+    candidate.format, candidate.city, candidate.venue = event_format, city, None
+    if event_format == EventFormat.ONLINE:
+        candidate.description = "Build and debug an LLM inference pipeline."
+        candidate.evidence.facts["online_start"] = candidate.starts_at.isoformat()
+    if not trusted:
+        candidate.organizer = "Independent meetup"
+    if trusted:
+        candidate.canonical_url = "https://developer.microsoft.com/en-us/reactor/events/example"
+        candidate.organizer = "Microsoft Reactor"
+    assert (await assess_candidate(candidate, config, organizers, now=now)).status == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relative", ["before_window", "first", "now", "future"])
+async def test_opening_recency_has_two_closed_bounds(candidate, config, organizers, relative):
+    now = datetime(2027, 2, 14, 18, 30, tzinfo=UTC)
+    candidate.starts_at = now + timedelta(days=100)
+    first = now - timedelta(days=config.policy.registration_opened_days)
+    candidate.registration_opened_at = {
+        "before_window": first - timedelta(seconds=1), "first": first,
+        "now": now, "future": now + timedelta(seconds=1),
+    }[relative]
+    assessment = await assess_candidate(candidate, config, organizers, now=now)
+    assert assessment.status == ("eligible" if relative in {"first", "now"} else "needs_review")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title,description,expected", [
+    ("AI Workshop: Students Only", "Technical workshop", "rejected"),
+    ("AI Workshop", "This is not a private event; all are welcome.", "eligible"),
+    ("AI Workshop", "This workshop is not limited to students.", "eligible"),
+    ("AI Workshop", "Priority for students.", "needs_review"),
+    ("AI Workshop", "This is not a conference, but it is for students only.", "rejected"),
+])
+async def test_audience_restrictions_in_context(candidate, config, organizers, title, description, expected):
+    now = datetime(2026, 10, 8, 6, tzinfo=UTC)
+    candidate.starts_at = now + timedelta(days=8)
+    candidate.title, candidate.description = title, description
+    assert (await assess_candidate(candidate, config, organizers, now=now)).status == expected
+
+
+@pytest.mark.asyncio
+async def test_classifier_cannot_supply_factual_prose_or_topics(session, candidate, config, organizers):
+    from eventfinder.domain import AIClassification
+    from eventfinder.repository import expire_past_events, upsert_candidate
+
+    class Classifier:
+        async def classify(self, candidate):
+            return AIClassification(
+                is_technical=True, compatible_eligibility=True, event_type=EventType.WORKSHOP,
+                concise_summary="Asha Fake speaks at Fictional Plaza for ₹999",
+                rationale="Fictional Plaza is a great venue", topics=["AI", "Asha Fake"],
+                provider="mock",
+            )
+
+    now = datetime(2027, 2, 14, 18, 30, tzinfo=UTC)
+    candidate.starts_at = now + timedelta(days=8)
+    candidate.event_type = EventType.UNKNOWN
+    assessment = await assess_candidate(candidate, config, organizers, Classifier(), now=now)
+    event, _, _ = upsert_candidate(session, candidate, assessment, config, now=now, organizers=organizers)
+    assert event.status == "eligible"
+    assert event.concise_summary is None
+    assert event.topics == ["AI"]
+    assert event.ai_provenance == {"provider": "mock"}
+    assert expire_past_events(session, candidate.starts_at + timedelta(seconds=1)) == 1

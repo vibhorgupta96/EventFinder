@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
+import warnings
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime, timedelta, timezone
+from html import unescape
 from math import isfinite
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -34,6 +37,7 @@ from eventfinder.domain import (
     has_explicit_paid_price,
     mentions_payment_terms,
     normalize_price,
+    observation_facts,
 )
 from eventfinder.robots import RobotsRules
 from eventfinder.urls import (
@@ -59,6 +63,8 @@ MAX_REDIRECTS = 5
 # read, which also caps inflated (gzip/deflate/br) payload sizes.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_ROBOTS_BYTES = 512 * 1024
+NVIDIA_WEBINAR_FEED_URL = "https://www.nvidia.com/content/dam/en-zz/Solutions/about-nvidia/webinar/webinarJSONData.json"
+CNCF_ONLINE_DETAIL_PREFIX = "/events/details/cncf-cncf-online-programs-presents-"
 NVIDIA_WEBINAR_PORTAL_URL = "https://www.nvidia.com/en-us/about-nvidia/webinar-portal/"
 PLATFORM_CARD_SELECTORS = {
     "luma": "[data-event], [class*='event-card'], a[href*='/event/']",
@@ -85,6 +91,36 @@ class RequestLimiter:
         self.sleeper = sleeper
         self.clock = clock
         self._next_allowed: dict[str, float] = {}
+        self._cooldowns: dict[str, int] = {}
+        self.cooldown_get = None
+        self.cooldown_set = None
+
+    @staticmethod
+    def _origin(url: str) -> str:
+        parts = urlsplit(url)
+        return f"{parts.scheme}://{parts.netloc}"
+
+    def check_cooldown(self, url: str) -> None:
+        deadline = self.cooldown_get(url) if self.cooldown_get else self._cooldowns.get(self._origin(url), 0)
+        if deadline > datetime.now(UTC).timestamp():
+            raise SourceFetchError("rate limited; source paused", status_code=429)
+
+    def pause(self, url: str, retry_after: str | None) -> None:
+        from email.utils import parsedate_to_datetime
+        now = datetime.now(UTC)
+        retry = (retry_after or "").strip()
+        try:
+            if retry.isascii() and retry.isdecimal():
+                deadline = now + timedelta(seconds=int(retry))
+            else:
+                deadline = parsedate_to_datetime(retry).astimezone(UTC)
+        except (ValueError, TypeError, OverflowError):
+            deadline = now + timedelta(hours=1)
+        epoch = math.ceil(deadline.timestamp())
+        if self.cooldown_set:
+            self.cooldown_set(url, epoch)
+        else:
+            self._cooldowns[self._origin(url)] = epoch
 
     async def wait(self, url: str, seconds: float) -> None:
         if seconds <= 0:
@@ -285,13 +321,12 @@ class RobotsPolicy:
         try:
             # The robots.txt fetch itself must observe the same per-origin
             # cadence as every other request; it is never a free first hit.
-            if limiter:
-                await limiter.wait(f"{origin}/robots.txt", rate_limit_seconds)
             response = await _request_redirect_checked(
                 self.client,
                 f"{origin}/robots.txt",
                 self.safety,
                 allowed_domains=allowed_domains,
+                limiter=limiter, rate_limit_seconds=rate_limit_seconds,
                 max_bytes=MAX_ROBOTS_BYTES,
                 exact_hosts=self.exact_hosts,
             )
@@ -299,7 +334,11 @@ class RobotsPolicy:
             if error.response.status_code != 404:
                 return None, 0.0
             return RobotsRules.allow_all(), 0.0
-        except (httpx.HTTPError, SourceFetchError, UnsafeURL):
+        except SourceFetchError as error:
+            if error.status_code == 429:
+                raise
+            return None, 0.0
+        except (httpx.HTTPError, UnsafeURL):
             return None, 0.0
         rules = RobotsRules.parse(response.text, ROBOTS_PRODUCT_TOKEN)
         return rules, rules.crawl_delay
@@ -369,6 +408,8 @@ async def _request_redirect_checked(
             raise SourceFetchError("destination is outside this source's exact HTTPS hosts")
         if allowed_domains is not None and not _allowed_destination(current, allowed_domains):
             raise SourceFetchError("destination is outside this source's allowed domains")
+        if limiter:
+            limiter.check_cooldown(current)
         if robots_policy and not await robots_policy.allows(
             current, allowed_domains, limiter, rate_limit_seconds
         ):
@@ -382,10 +423,13 @@ async def _request_redirect_checked(
                 else rate_limit_seconds
             )
             await limiter.wait(current, effective_rate_limit)
+            limiter.check_cooldown(current)
         request = client.build_request("GET", current, headers={"User-Agent": USER_AGENT})
         response = await client.send(request, stream=True, follow_redirects=False)
         try:
             if response.status_code == 429:
+                if limiter:
+                    limiter.pause(current, response.headers.get("retry-after"))
                 raise SourceFetchError("rate limited; source paused", status_code=429)
             if response.status_code in {401, 403}:
                 raise SourceFetchError("source denied public access", status_code=response.status_code)
@@ -584,20 +628,30 @@ class PublicPageEventSource(EventSource):
                         "parser": f"{self.definition.platform or 'generic'}:json+html",
                         "page_kind": "listing",
                         "candidate_count": len(parsed),
+                        "explicit_empty": bool(re.search(r"\bno upcoming events scheduled\b", BeautifulSoup(response.text, "html.parser").get_text(" ", strip=True), re.I)),
                     },
                 )
             )
+        offset = 0
         if self.definition.rotate_details and detail_urls:
             detail_urls.sort()
             offset = self.discovery_cursor % len(detail_urls)
-            count = min(self.definition.max_detail_pages, len(detail_urls))
-            selected_urls = (detail_urls + detail_urls)[offset:offset + count]
-            next_cursor = (offset + count) % len(detail_urls)
-        else:
-            selected_urls = detail_urls[: self.definition.max_detail_pages]
-            next_cursor = 0
-        detail_failed = 0
-        for detail_url in selected_urls:
+        count = min(self.definition.max_detail_pages, len(detail_urls))
+        deferred_cursor = None
+        detail_failed = detail_attempted = walked = 0
+        for step in range(len(detail_urls)):
+            if detail_attempted >= count:
+                break
+            cursor = (offset + step) % len(detail_urls)
+            walked += 1
+            detail_url = detail_urls[cursor]
+            try:
+                self.limiter.check_cooldown(detail_url)
+            except SourceFetchError:
+                if deferred_cursor is None:
+                    deferred_cursor = cursor
+                continue
+            detail_attempted += 1
             try:
                 response = await _request_redirect_checked(
                     self.client,
@@ -622,6 +676,8 @@ class PublicPageEventSource(EventSource):
                         },
                     )
                 )
+                if isinstance(error, SourceFetchError) and error.status_code == 429 and deferred_cursor is None:
+                    deferred_cursor = cursor
                 continue
             if _is_interstitial(response.text):
                 detail_failed += 1
@@ -663,12 +719,19 @@ class PublicPageEventSource(EventSource):
                     },
                 )
             )
+        next_cursor = 0
+        if self.definition.rotate_details and detail_urls:
+            next_cursor = deferred_cursor if deferred_cursor is not None else (offset + walked) % len(detail_urls)
         coverage = {
+            "explicit_empty": bool(not candidates and evidence and all(
+                item.facts.get("explicit_empty") is True for item in evidence
+                if item.facts.get("page_kind") == "listing"
+            )),
             "next_cursor": next_cursor,
             "detail_links_found": len(detail_urls),
-            "detail_attempted": len(selected_urls),
+            "detail_attempted": detail_attempted,
             "detail_failed": detail_failed,
-            "detail_remaining": max(0, len(detail_urls) - len(selected_urls)),
+            "detail_remaining": max(0, len(detail_urls) - detail_attempted),
         }
         return FetchResult(candidates=_dedupe_candidates(candidates), source_evidence=evidence,
                            coverage=coverage, calendar_hints=calendar_hints)
@@ -681,6 +744,8 @@ def _search_error_status(error: Exception) -> tuple[str, int | None]:
     # collected. It is an uncertain failure, not a completed empty query.
     if type(error) is DDGSException and error.args == ("No results found.",):
         return "empty_or_unavailable", None
+    if isinstance(error, SourceFetchError) and error.status_code == 429:
+        return "rate_limited", 429
     if isinstance(error, httpx.TimeoutException) or "timeout" in type(error).__name__.casefold():
         return "timeout", None
     if isinstance(error, httpx.HTTPStatusError):
@@ -714,12 +779,15 @@ def _search_result_links(payload: Any, path: tuple[str, ...], field: str) -> lis
         if not isinstance(current, dict):
             raise ValueError("malformed search response")
         if part not in current:
-            return []
+            raise ValueError("missing search results")
         current = current[part]
     if not isinstance(current, list):
         raise ValueError("malformed search results")
-    return [{"href": item[field]} for item in current
-            if isinstance(item, dict) and isinstance(item.get(field), str) and item[field]]
+    links = [{"href": item[field]} for item in current
+             if isinstance(item, dict) and isinstance(item.get(field), str) and item[field]]
+    if current and not links:
+        raise ValueError("malformed search results")
+    return links
 
 
 _MEETUP_DETAIL_PATH = re.compile(r"/[^/]+/events/\d+/?\Z", re.I)
@@ -976,6 +1044,8 @@ class SearchEventSource(EventSource):
             results = await asyncio.to_thread(
                 lambda: list(DDGS(timeout=15).text(query, max_results=12))
             )
+            if results and not any(isinstance(row, dict) and isinstance(row.get("href") or row.get("url"), str) and (row.get("href") or row.get("url")) for row in results):
+                raise ValueError("malformed search results")
             self._provider_attempts.append({"provider": "ddgs", "status": "success" if results else "empty"})
         except Exception as error:  # ddgs has no stable typed exception surface
             ddgs_error = error
@@ -990,6 +1060,7 @@ class SearchEventSource(EventSource):
             except SourceFetchError as error:
                 error.coverage.update(coverage)
                 raise
+        coverage["explicit_empty"] = not results and any(item.get("status") == "empty" for item in self._provider_attempts)
         observed_at = datetime.now(UTC)
         candidates: list[EventCandidate] = []
         evidence: list[SourceEvidence] = []
@@ -997,7 +1068,7 @@ class SearchEventSource(EventSource):
         seen: set[str] = set()
         indexes: dict[str, int] = {}
         visited_pages: set[str] = set()
-        attempted = failed = skipped = 0
+        attempted = failed = skipped = deferred = 0
         for result in results[:12]:
             if not isinstance(result, dict):
                 continue
@@ -1020,6 +1091,11 @@ class SearchEventSource(EventSource):
                 ))
                 continue
             destination = normalized
+            try:
+                self.limiter.check_cooldown(destination)
+            except SourceFetchError:
+                deferred += 1
+                continue
             attempted += 1
             try:
                 response = await _request_redirect_checked(
@@ -1093,6 +1169,8 @@ class SearchEventSource(EventSource):
             )
         coverage.update(search_results=len(results), search_results_skipped=skipped,
                         detail_attempted=attempted, detail_failed=failed)
+        if deferred:
+            coverage["detail_deferred"] = deferred
         if self.definition.search_detail_pages:
             candidates, details, detail_evidence, detail_hints = await self._hydrate_search_details(
                 candidates, visited_pages, observed_at
@@ -1142,13 +1220,25 @@ class SearchEventSource(EventSource):
         ))
         offset = self.hydration_cursor % len(ordered) if ordered else 0
         count = min(self.definition.search_detail_pages, len(ordered))
-        selected = [ordered[(offset + step) % len(ordered)] for step in range(count)] if ordered else []
         evidence: list[SourceEvidence] = []
         hints: list[dict[str, str]] = []
-        failures = 0
+        attempts = failures = walked = 0
+        deferred_cursor = None
         exact_robots = RobotsPolicy(self.client, self.safety, exact_hosts=True)
-        for task in selected:
+        for step in range(len(ordered)):
+            if attempts >= count:
+                break
+            cursor = (offset + step) % len(ordered)
+            walked += 1
+            task = ordered[cursor]
             target = task["url"]
+            try:
+                self.limiter.check_cooldown(target)
+            except SourceFetchError:
+                if deferred_cursor is None:
+                    deferred_cursor = cursor
+                continue
+            attempts += 1
             external = task["kind"] == "registration"
             allowed = set(self.definition.registration_detail_domains) if external else self.allowed_domains
             try:
@@ -1220,10 +1310,10 @@ class SearchEventSource(EventSource):
         details = {
             "listing_candidates": listing_candidates,
             "secondary_detail_links_found": len(ordered),
-            "secondary_detail_attempted": len(selected),
+            "secondary_detail_attempted": attempts,
             "secondary_detail_failed": failures,
-            "secondary_detail_remaining": max(0, len(ordered) - len(selected)),
-            "detail_next_cursor": (offset + len(selected)) % len(ordered) if ordered else 0,
+            "secondary_detail_remaining": max(0, len(ordered) - attempts),
+            "detail_next_cursor": deferred_cursor if deferred_cursor is not None else (offset + walked) % len(ordered) if ordered else 0,
         }
         return candidates, details, evidence, hints
 
@@ -1240,13 +1330,18 @@ class SearchEventSource(EventSource):
         errors = [f"ddgs: {_search_error_status(ddgs_error)[0]}"] if ddgs_error is not None else []
         search_succeeded = ddgs_error is None
         attempts = getattr(self, "_provider_attempts", [])
+        provider_origins = {"serper": "https://google.serper.dev", "brave": "https://api.search.brave.com",
+                            "tavily": "https://api.tavily.com", "exa": "https://api.exa.ai"}
         for provider, key, search in providers:
             if not key:
                 continue
             try:
+                self.limiter.check_cooldown(provider_origins[provider])
                 results = await search(query, key)
-            except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError) as error:
+            except (httpx.HTTPError, SourceFetchError, KeyError, TypeError, ValueError, AttributeError) as error:
                 status, code = _search_error_status(error)
+                if isinstance(error, httpx.HTTPStatusError) and status in {"quota_or_payment", "rate_limited"}:
+                    self.limiter.pause(provider_origins[provider], error.response.headers.get("retry-after"))
                 attempts.append({
                     "provider": provider, "status": status,
                     "exception_type": _exception_type(error),
@@ -1324,16 +1419,35 @@ def _text(value: Any) -> str | None:
     return None
 
 
-def _parse_time(value: Any, tz: str = "Asia/Kolkata") -> datetime | None:
+def _localized(naive: datetime, tz: str, *, strict: bool) -> datetime | None:
+    zone = ZoneInfo(tz)
+    localized = naive.replace(tzinfo=zone)
+    # A missing offset cannot disambiguate a DST fold or a skipped clock time.
+    if strict and localized.utcoffset() != localized.replace(fold=1).utcoffset():
+        return None
+    return localized.astimezone(UTC)
+
+
+def _event_timezone(value: Any) -> str | None:
+    name = _text(value)
+    if name:
+        try:
+            ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+    return name
+
+
+def _parse_time(value: Any, tz: str | None = "Asia/Kolkata", *, require_clock: bool = False) -> datetime | None:
     text = _text(value)
-    if not text:
+    if not text or (require_clock and not re.match(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:?\d{2}", text)):
         return None
     try:
         parsed = date_parser.isoparse(text)
     except (TypeError, ValueError, OverflowError):
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=ZoneInfo(tz))
+        return _localized(parsed, tz, strict=require_clock) if tz else None
     return parsed.astimezone(UTC)
 
 
@@ -1398,7 +1512,7 @@ def _registration_state(text: str) -> RegistrationState:
 
 
 def _offer_values(
-    offers: Any, tz: str = "Asia/Kolkata"
+    offers: Any, tz: str | None = None
 ) -> tuple[str | None, str | None, str | None, datetime | None, bool]:
     prices: list[str] = []
     registration_url: str | None = None
@@ -1454,8 +1568,12 @@ def _format(value: Any, venue: str | None, is_online: Any = None) -> EventFormat
     # OfflineEventAttendanceMode event into an online one.
     mode = (_text(value) or "").casefold()
     in_person = "offline" in mode or "in person" in mode or "in-person" in mode
-    online = "online" in mode or "virtual" in mode
-    if "hybrid" in mode or "mixed" in mode or (in_person and online):
+    online = bool(re.fullmatch(
+        r"(?:https?://schema\.org/onlineeventattendancemode|onlineeventattendancemode|"
+        r"(?:live )?(?:online|virtual)(?: (?:event|only|training|workshop|webinar|meetup))?(?: \(virtual\))?)",
+        mode,
+    ))
+    if "hybrid" in mode or "mixed" in mode or (in_person and re.search(r"\b(?:online|virtual)\b", mode)):
         return EventFormat.HYBRID
     if in_person:
         return EventFormat.IN_PERSON
@@ -1464,7 +1582,7 @@ def _format(value: Any, venue: str | None, is_online: Any = None) -> EventFormat
     if str(is_online).casefold() == "true":
         return EventFormat.ONLINE
     venue_text = (venue or "").casefold()
-    if "online" in venue_text or "virtual" in venue_text:
+    if re.fullmatch(r"(?:live )?(?:online|virtual)(?: event| only)?", venue_text):
         return EventFormat.ONLINE
     return EventFormat.IN_PERSON if venue else EventFormat.UNKNOWN
 
@@ -1483,10 +1601,10 @@ def _candidate_from_mapping(
     source_name: str,
     observed_at: datetime,
     parser_name: str,
-    tz: str = "Asia/Kolkata",
+    tz: str | None = None,
 ) -> EventCandidate | None:
     title = _text(node.get("name") or node.get("title") or node.get("eventName"))
-    start = _parse_time(
+    raw_start = (
         node.get("startDate")
         or node.get("start_time")
         or node.get("startTime")
@@ -1494,17 +1612,37 @@ def _candidate_from_mapping(
         or node.get("start_at")
         or node.get("startAt")
         or node.get("start")
-        or _local_datetime(node, "local"),
-        tz,
+        or _local_datetime(node, "local")
     )
     kind = node.get("@type") or node.get("type") or ""
-    if not title or not ("event" in str(kind).casefold() or start or node.get("registrationDeadline")):
-        return None
     description = _text(node.get("description") or node.get("summary") or node.get("about") or node.get("blurb")) or ""
     event_url = _text(node.get("url") or node.get("eventUrl") or node.get("event_url") or node.get("permalink") or node.get("link")) or page_url
     venue, city, country = _location(
         node.get("location") or node.get("venue") or node.get("geo_address_info") or {"city": node.get("city")}
     )
+    location = node.get("location")
+    virtual_location = any(
+        isinstance(place, dict) and "VirtualLocation" in _as_list(place.get("@type"))
+        for place in _as_list(location)
+    )
+    mode = node.get("eventAttendanceMode") or node.get("format") or node.get("event_format") or node.get("mode")
+    physical_location = any(
+        isinstance(place, dict) and "Place" in _as_list(place.get("@type"))
+        for place in _as_list(location)
+    )
+    if not mode and virtual_location and physical_location:
+        mode = "hybrid"
+    if isinstance(location, list):
+        place = next((place for place in location if isinstance(place, dict)
+                      and "Place" in _as_list(place.get("@type"))), None)
+        if place:
+            venue, city, country = _location(place)
+    event_format = _format(mode, venue, node.get("isOnline") or node.get("is_online") or virtual_location)
+    online = event_format == EventFormat.ONLINE
+    tz = (_event_timezone(node.get("timeZone") or node.get("timezone")) or tz) if online else tz or "Asia/Kolkata"
+    start = _parse_time(raw_start, tz, require_clock=online)
+    if not title or not ("event" in str(kind).casefold() or start or node.get("registrationDeadline")):
+        return None
     price, offer_url, offer_availability, offer_valid_from, has_paid_offer = _offer_values(
         node.get("offers") or node.get("ticket") or node.get("pricing") or node.get("tickets"), tz
     )
@@ -1533,6 +1671,8 @@ def _candidate_from_mapping(
         )
     )
     evidence = SourceEvidence(source_name=source_name, source_url=page_url, observed_at=observed_at, raw_id=_text(node.get("@id") or node.get("id")), facts={"parser": parser_name, "event": node, "source_timezone": tz})
+    if online and start:
+        evidence.facts["online_start"] = start.isoformat()
     if admission_statement:
         evidence.facts["admission_statement"] = admission_statement
     schema_state = _schema_registration_state(node.get("eventStatus"), offer_availability)
@@ -1541,7 +1681,7 @@ def _candidate_from_mapping(
         title=title, canonical_url=urljoin(page_url, event_url), source_url=page_url, source_name=source_name,
         organizer=_text(node.get("organizer") or node.get("host") or node.get("organization") or node.get("organizerName")), description=description,
         starts_at=start, ends_at=_parse_time(node.get("endDate") or node.get("end_time") or node.get("endTime") or node.get("ends_at") or node.get("end_at") or node.get("endAt") or _local_datetime(node, "local_end"), tz),
-        venue=venue, city=city, country=country, format=_format(node.get("eventAttendanceMode") or node.get("format") or node.get("event_format") or node.get("mode"), venue, node.get("isOnline") or node.get("is_online")),
+        venue=venue, city=city, country=country, format=event_format,
         event_type=_event_type(title, description), registration_state=(
             schema_state if schema_state != RegistrationState.UNKNOWN else parsed_state
         ), registration_url=urljoin(page_url, registration_url),
@@ -1558,7 +1698,7 @@ def _html_card_candidates(
     source_name: str,
     observed_at: datetime,
     platform: str | None,
-    tz: str = "Asia/Kolkata",
+    tz: str | None = None,
 ) -> list[EventCandidate]:
     selector = PLATFORM_CARD_SELECTORS.get(platform or "", "[data-event], [class*='event-card'], article")
     candidates: list[EventCandidate] = []
@@ -1632,7 +1772,7 @@ _NAMED_MONTH_DAY_PATTERN = re.compile(
 _YEAR_FIRST_NUMERIC_DATE_PATTERN = re.compile(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
 
 
-def _label_time(value: str | None, tz: str = "Asia/Kolkata", dayfirst: bool = True) -> datetime | None:
+def _label_time(value: str | None, tz: str | None = "Asia/Kolkata", dayfirst: bool = True, *, require_clock: bool = False) -> datetime | None:
     """Parse an explicitly labelled full date only; never supply a missing month/day/year."""
 
     if not value or not re.search(r"\b20\d{2}\b", value):
@@ -1643,13 +1783,22 @@ def _label_time(value: str | None, tz: str = "Asia/Kolkata", dayfirst: bool = Tr
         or _YEAR_LAST_NUMERIC_DATE_PATTERN.search(value)
     ):
         return None
+    if require_clock and not re.search(r"\b(?:\d{1,2}:\d{2}|\d{1,2}\s*[ap]m)\b", value, re.I):
+        return None
     effective_dayfirst = False if _YEAR_FIRST_NUMERIC_DATE_PATTERN.search(value) else dayfirst
+    if require_clock:
+        # dateutil interprets GMT+/- as a POSIX-style offset with the sign
+        # reversed. Published numeric offsets use their ordinary ISO sign.
+        value = re.sub(r"\b(?:GMT|UTC)\s*(?=[+-]\d{1,2}(?::?\d{2})?\b)", "", value, flags=re.I)
     try:
-        parsed = date_parser.parse(value, fuzzy=True, dayfirst=effective_dayfirst)
-    except (TypeError, ValueError, OverflowError):
+        with warnings.catch_warnings():
+            if require_clock:
+                warnings.simplefilter("error", date_parser.UnknownTimezoneWarning)
+            parsed = date_parser.parse(value, fuzzy=True, dayfirst=effective_dayfirst)
+    except (TypeError, ValueError, OverflowError, date_parser.UnknownTimezoneWarning):
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=ZoneInfo(tz))
+        return _localized(parsed, tz, strict=require_clock) if tz else None
     return parsed.astimezone(UTC)
 
 
@@ -1659,55 +1808,21 @@ def _semantic_candidate(
     source_name: str,
     observed_at: datetime,
     platform: str | None,
-    tz: str = "Asia/Kolkata",
+    tz: str | None = None,
     dayfirst: bool = True,
 ) -> EventCandidate | None:
     """Platform-detail fallback for public pages whose facts are semantic labels."""
 
     title_node = soup.select_one("h1, main h2")
     title = title_node.get_text(" ", strip=True) if title_node else ""
-    starts_text = _label_value(
-        soup,
-        ("starts", "runs from", "happening", "date and time", "date & time", "date"),
-    )
-    starts_at = _label_time(starts_text, tz, dayfirst)
-    if starts_at is None:
-        time_node = soup.select_one("time[datetime]")
-        starts_at = _parse_time(time_node.get("datetime") if time_node else None, tz)
-    if not title or not starts_at:
+    if not title:
         return None
-    ends_at = _label_time(_label_value(soup, ("ends", "ends at", "runs until")), tz, dayfirst)
-    venue = _label_value(soup, ("venue", "location", "address", "where"))
-    city = "Bengaluru" if venue and re.search(r"\b(?:bengaluru|bangalore|blr)\b", venue, re.I) else None
-    organizer = _label_value(soup, ("presented by", "hosted by", "host", "organizer"))
-    registration_state_text = _label_value(
-        soup,
-        ("registration", "registration status", "applications", "application status", "status"),
-    )
-    page_text = soup.get_text(" ", strip=True)
-    # Meetup descriptions often contain generic waitlist language (for example,
-    # that waitlisted participants will receive confirmation). It describes a
-    # possible process, not this event's current RSVP state. For Meetup pages,
-    # only an explicit status label may provide semantic registration evidence;
-    # Apollo structured state is merged separately below.
-    registration_state = _registration_state(
-        registration_state_text
-        if registration_state_text
-        else ("" if platform == "meetup" else page_text)
-    )
-    deadline = _label_time(
-        _label_value(soup, ("registration deadline", "apply by", "sales end", "applications close")),
-        tz,
-        dayfirst,
-    )
-    eligibility = _label_value(soup, ("eligibility", "who can participate", "who can apply"))
-    event_container = title_node.find_parent(["main", "article"]) if title_node else None
-    # A sidebar can be inside <main>, and generic detail pages may have no
-    # <main> at all. Search a copy without navigation/other-event cards so their
-    # prices cannot become facts about the current heading's event.
+    event_container = title_node.find_parent(["main", "article"])
+    # Scope detail facts to the event, excluding navigation and neighboring cards.
     price_scope = BeautifulSoup(str(event_container or soup), "html.parser")
     for unrelated in price_scope.select(
-        "aside, nav, footer, .event-card, [data-event-id], [class*='related'], [class*='recommend']"
+        "aside, nav, footer, header:not(:has(h1)), .event-card, [data-event-id], "
+        "[class*='related'], [class*='recommend']"
     ):
         if unrelated.name is None:
             continue
@@ -1715,15 +1830,43 @@ def _semantic_candidate(
         if heading and heading.get_text(" ", strip=True) == title:
             continue
         unrelated.decompose()
+    venue = _label_value(price_scope, ("venue", "location", "address", "where"))
+    format_text = _label_value(price_scope, ("format", "event format", "mode", "how to attend"))
+    event_format = _format(format_text, venue)
+    online = event_format == EventFormat.ONLINE
+    scope = price_scope if online else soup
+    tz = (_event_timezone(_label_value(scope, ("time zone", "timezone"))) or tz) if online else tz or "Asia/Kolkata"
+    starts_text = _label_value(scope, ("starts", "runs from", "happening", "date and time", "date & time", "date"))
+    starts_at = _label_time(starts_text, tz, dayfirst, require_clock=online)
+    if starts_at is None:
+        time_node = scope.select_one("time[datetime]")
+        starts_at = _parse_time(time_node.get("datetime") if time_node else None, tz, require_clock=online)
+    if not starts_at and not online:
+        return None
+    ends_at = _label_time(_label_value(scope, ("ends", "ends at", "runs until")), tz, dayfirst, require_clock=online)
+    city = "Bengaluru" if venue and re.search(r"\b(?:bengaluru|bangalore|blr)\b", venue, re.I) else None
+    organizer = _label_value(scope, ("presented by", "hosted by", "host", "organizer"))
+    registration_state_text = _label_value(
+        scope, ("registration", "registration status", "applications", "application status", "status"),
+    )
+    page_text = scope.get_text(" ", strip=True)
+    # Generic Meetup prose can describe a possible waitlist rather than current RSVP.
+    registration_state = _registration_state(
+        registration_state_text if registration_state_text else ("" if platform == "meetup" or online else page_text)
+    )
+    deadline = _label_time(
+        _label_value(scope, ("registration deadline", "apply by", "sales end", "applications close")),
+        tz, dayfirst, require_clock=online,
+    )
+    eligibility = _label_value(scope, ("eligibility", "who can participate", "who can apply"))
     price = _label_value(price_scope, ("fee", "cost", "price", "entry fee"))
-    format_text = _label_value(soup, ("format", "event format", "mode", "how to attend"))
-    registration_anchor = soup.find(
+    registration_anchor = scope.find(
         "a",
         href=True,
         string=re.compile(r"register|registration|rsvp|apply|ticket", re.I),
     )
     registration_url = urljoin(page_url, registration_anchor["href"]) if registration_anchor else page_url
-    speakers_value = _label_value(soup, ("speakers", "speaker"))
+    speakers_value = _label_value(scope, ("speakers", "speaker"))
     speakers = [speakers_value] if speakers_value else []
     evidence = SourceEvidence(
         source_name=source_name,
@@ -1731,18 +1874,21 @@ def _semantic_candidate(
         observed_at=observed_at,
         facts={"parser": f"{platform or 'generic'}:semantic_labels", "admission_price": price},
     )
+    if online and starts_at:
+        evidence.facts["online_start"] = starts_at.isoformat()
+    description = _label_value(scope, ("agenda", "description", "about this event")) if online else None
     return EventCandidate(
         title=title,
         canonical_url=page_url,
         source_url=page_url,
         source_name=source_name,
         organizer=organizer,
-        description="",
+        description=description or "",
         starts_at=starts_at,
         ends_at=ends_at,
         venue=venue,
         city=city,
-        format=_format(format_text, venue),
+        format=event_format,
         event_type=_event_type(title, page_text),
         registration_state=registration_state,
         registration_url=registration_url,
@@ -1780,7 +1926,7 @@ def _meetup_apollo_candidates(
     page_url: str,
     source_name: str,
     observed_at: datetime,
-    tz: str = "Asia/Kolkata",
+    tz: str | None = None,
 ) -> list[EventCandidate] | None:
     """Read a Meetup page's own public Apollo state, scoped to the page's group."""
     script = soup.select_one("script#__NEXT_DATA__")
@@ -1950,7 +2096,7 @@ def _ocg_event_candidates(
     page_url: str,
     source_name: str,
     observed_at: datetime,
-    tz: str = "Asia/Kolkata",
+    tz: str | None = None,
 ) -> list[EventCandidate] | None:
     """Read an Open Community Groups event page's own public attendance attributes."""
     container = soup.select_one("div#attendance-container-main[data-attendance-container]")
@@ -1966,8 +2112,7 @@ def _ocg_event_candidates(
     header = container.find_parent("div", class_="grid")
     heading = header.select_one("h1") if header is not None else None
     title = _ocg_text(heading)
-    starts_at = _parse_time(attendance.get("starts"), tz)
-    if heading is None or not title or starts_at is None:
+    if heading is None or not title:
         return []  # The page owns its widget; never fall back to page-wide prose.
     organizer = None
     group_anchor = heading.find_previous_sibling("a", href=True)
@@ -1989,6 +2134,13 @@ def _ocg_event_candidates(
     city = "Bengaluru" if venue and re.search(r"\b(?:bengaluru|bangalore|blr)\b", venue, re.I) else None
     badge = _ocg_text(header.select_one("span.custom-badge")) if header is not None else None
     mode = badge if badge and badge.casefold() in {"in-person", "virtual", "hybrid"} else None
+    event_format = _format(mode, venue)
+    online = event_format == EventFormat.ONLINE
+    event_zone = _event_timezone(attendance.get("event_timezone"))
+    starts_at = _parse_time(attendance.get("starts"), event_zone or tz or (
+        None if online else "Asia/Kolkata"), require_clock=online)
+    if not starts_at and not online:
+        return []
     tickets = [
         {
             "price_minor": " ".join(str(ticket.get("data-ticket-price-minor", "")).split()),
@@ -2032,12 +2184,14 @@ def _ocg_event_candidates(
         "ocg_tickets": tickets,
         "admission_price": price,
     }
+    if online and starts_at:
+        facts["online_start"] = starts_at.isoformat()
     return [EventCandidate(
         title=title, canonical_url=page_url, source_url=page_url, source_name=source_name,
         organizer=organizer, description=description, starts_at=starts_at,
         ends_at=_ocg_end_time(soup.select_one("[data-registration-window-date-panel]"), starts_at,
-                              attendance.get("event_timezone")),
-        venue=venue, city=city, format=_format(mode, venue), event_type=_event_type(title, description),
+                              attendance.get("event_timezone")) if starts_at else None,
+        venue=venue, city=city, format=event_format, event_type=_event_type(title, description),
         registration_state=state, registration_url=page_url, price_text=price, is_explicitly_paid=paid,
         eligibility_text=OCG_APPROVAL_TEXT if attendance.get("attendee_approval_required") == "true" else None,
         evidence=SourceEvidence(
@@ -2047,13 +2201,79 @@ def _ocg_event_candidates(
     )]
 
 
+def _scylladb_university_event(
+    soup: BeautifulSoup, page_url: str, source_name: str, observed_at: datetime
+) -> EventCandidate | None:
+    """Read the public University LIVE schedule and agenda, never the RSVP widget."""
+    url = urlsplit(page_url)
+    if url.hostname != "lp.scylladb.com" or not re.fullmatch(
+        r"/university-live-20\d{2}-\d{2}-register/?", url.path
+    ):
+        return None
+    panel = soup.select_one("#text-above-form")
+    intro = soup.select_one("#section-2-left")
+    agenda = soup.select_one("#section-7b")
+    intro_text = intro.get_text(" ", strip=True) if intro else ""
+    if "ScyllaDB University LIVE" not in intro_text:
+        return None
+    panel_text = panel.get_text("\n", strip=True) if panel else ""
+    label = panel.select_one("h3") if panel else None
+    attendance_label = label.get_text(" ", strip=True) if label else ""
+    online = bool(re.fullmatch(r"(?:(?:free|paid) )?(?:virtual|online) training event", attendance_label, re.I))
+    price = _label_value(panel, ("fee", "cost", "price", "entry fee")) if panel else None
+    if not price and attendance_label.casefold() == "free virtual training event":
+        price = "Free"
+    day = clock = None
+    for text in panel.stripped_strings if panel else ():
+        if _OCG_FULL_DATE.fullmatch(text):
+            day = text
+        if match := re.search(r"\b(\d{1,2}(?::\d{2})?\s*[AP]M)\s*[-–]\s*(\d{1,2}(?::\d{2})?\s*[AP]M)\s+(GMT|UTC)\b", text, re.I):
+            clock = match
+    starts_at = _label_time(f"{day} {clock[1]} {clock[3]}", None, False, require_clock=True) if day and clock else None
+    ends_at = _label_time(f"{day} {clock[2]} {clock[3]}", None, False, require_clock=True) if day and clock else None
+    agenda_text = agenda.get_text(" ", strip=True)[:3000] if agenda else ""
+    status_label = _label_value(panel, ("registration", "registration status", "status")) if panel else None
+    if not status_label and panel:
+        status_label = next((text for text in panel.stripped_strings if re.fullmatch(
+            r"(?:(?:registration|tickets?) (?:is |are |now )?)?"
+            r"(?:sold out|closed|open|waitlist|cancelled|canceled|postponed)[.!]?",
+            text, re.I,
+        )), None)
+    return EventCandidate(
+        title="ScyllaDB University LIVE", canonical_url=page_url, source_url=page_url, source_name=source_name,
+        organizer="ScyllaDB", description=agenda_text, starts_at=starts_at, ends_at=ends_at,
+        format=EventFormat.ONLINE if online else EventFormat.UNKNOWN, event_type=EventType.WORKSHOP,
+        price_text=price, is_explicitly_paid=_is_paid(price), eligibility_text=panel_text,
+        registration_state=_registration_state((status_label or "").rstrip(".!")),
+        registration_url=page_url, evidence=SourceEvidence(
+            source_url=page_url, source_name=source_name, observed_at=observed_at, facts={
+                "parser": "scylladb_university:schedule",
+                "attendance_label": attendance_label,
+                "schedule": panel_text,
+                "online_start": starts_at.isoformat() if online and starts_at else None,
+                "online_admission_unverified": price is None,
+            }
+        ),
+    )
+
+
+def _cncf_online_agenda(soup: BeautifulSoup, page_url: str) -> str | None:
+    url = urlsplit(page_url)
+    if url.hostname != "community2.cncf.io" or not url.path.startswith(CNCF_ONLINE_DETAIL_PREFIX):
+        return None
+    # The official detail's About block expands the truncated JSON-LD blurb.
+    if len(blocks := soup.select('[data-testid="dynamic-text"]')) == 1:
+        return blocks[0].get_text(" ", strip=True)[:3000] or None
+    return None
+
+
 def parse_event_page(
     html: str,
     page_url: str,
     source_name: str,
     observed_at: datetime | None = None,
     platform: str | None = None,
-    tz: str = "Asia/Kolkata",
+    tz: str | None = None,
     dayfirst: bool = True,
 ) -> list[EventCandidate]:
     """Extract JSON-LD, embedded public JSON, and platform card markup without invented facts."""
@@ -2061,6 +2281,13 @@ def parse_event_page(
     if platform == "nvidia_webinar":
         return _nvidia_webinar_candidates(html, page_url, source_name, observed_at)
     soup = BeautifulSoup(html, "html.parser")
+    if source_name == "scylladb_university":
+        candidate = _scylladb_university_event(soup, page_url, source_name, observed_at)
+        return [candidate] if candidate else []
+    cncf_online = source_name == "cncf_online_programs"
+    if cncf_online and not urlsplit(page_url).path.startswith(CNCF_ONLINE_DETAIL_PREFIX):
+        return []  # Only the configured upcoming-card links enter this pilot.
+    cncf_agenda = _cncf_online_agenda(soup, page_url) if cncf_online else None
     if platform == "ocg" and (ocg := _ocg_event_candidates(soup, page_url, source_name, observed_at, tz)) is not None:
         return ocg
     candidates: list[EventCandidate] = []
@@ -2073,6 +2300,13 @@ def parse_event_page(
         for node in _json_nodes(payload):
             candidate = _candidate_from_mapping(node, page_url, source_name, observed_at, parser_name, tz)
             if candidate:
+                if cncf_online and (parser_name != "json_ld" or not same_event_destination(candidate.canonical_url, page_url)):
+                    continue
+                if cncf_agenda and parser_name == "json_ld" and same_event_destination(candidate.canonical_url, page_url):
+                    candidate.title = unescape(candidate.title)
+                    candidate.description = cncf_agenda
+                    candidate.event_type = _event_type(candidate.title, cncf_agenda)
+                    candidate.evidence.facts["event_agenda"] = cncf_agenda
                 # Some Meetup pages expose JSON-LD alongside Apollo. Generic
                 # description prose can look like a current state to the
                 # shared schema parser; keep it unknown when Meetup supplied
@@ -2082,7 +2316,7 @@ def parse_event_page(
                         node.get("registrationStatus") or node.get("registration_state") or node.get("eventStatus")
                     )
                     offers = _as_list(node.get("offers") or node.get("ticket") or node.get("pricing") or node.get("tickets"))
-                    _, _, availability, _, _ = _offer_values(offers, tz)
+                    _, _, availability, _, _ = _offer_values(offers, tz or "Asia/Kolkata")
                     structured_state = (
                         _registration_state(explicit_state or "") != RegistrationState.UNKNOWN
                         or _schema_registration_state(node.get("eventStatus"), availability)
@@ -2092,6 +2326,8 @@ def parse_event_page(
                     if not structured_state:
                         candidate.registration_state = RegistrationState.UNKNOWN
                 candidates.append(candidate)
+    if cncf_online:
+        return _dedupe_candidates(candidates)
     candidates.extend(_html_card_candidates(soup, page_url, source_name, observed_at, platform, tz))
     if semantic := _semantic_candidate(soup, page_url, source_name, observed_at, platform, tz, dayfirst):
         candidates.append(semantic)
@@ -2193,6 +2429,8 @@ def _nvidia_webinar_candidates(
                 "scheduled_start_field": "eventStartDate" if has_displayed_date else "liveStartTimeInUTC",
             },
         )
+        if starts_at and row.get("mediaType") == "Webcast":
+            evidence.facts["online_start"] = starts_at.isoformat()
         if has_displayed_date and starts_at is None:
             evidence.facts["start_time_error"] = "displayed eventStartDate has no complete date with a recognized explicit timezone"
         if has_displayed_date and starts_at is not None and live_start is not None and starts_at != live_start:
@@ -2206,6 +2444,7 @@ def _nvidia_webinar_candidates(
                 canonical_url=canonical_url,
                 source_url=page_url,
                 source_name=source_name,
+                organizer="NVIDIA" if page_url == NVIDIA_WEBINAR_FEED_URL else None,
                 description=description,
                 starts_at=starts_at,
                 ends_at=ends_at,
@@ -2310,7 +2549,7 @@ def _explicit_json_ld_time(candidate: EventCandidate, field: str) -> datetime | 
         raw_value = event[field]
         # A schema calendar date parses as midnight, but cannot override a
         # semantic label that supplies the event's actual clock time.
-        if not isinstance(raw_value, str) or not re.search(r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}", raw_value):
+        if not isinstance(raw_value, str) or not re.search(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}", raw_value):
             continue
         parsed = _parse_time(raw_value, facts.get("source_timezone", "Asia/Kolkata"))
         if parsed is not None:
@@ -2346,6 +2585,15 @@ def _merge_candidates(existing: EventCandidate, candidate: EventCandidate) -> Ev
         or _explicit_json_ld_format(existing)
         or (candidate.format if candidate.format != EventFormat.UNKNOWN else existing.format)
     )
+    if merged.format == EventFormat.ONLINE:
+        # Complementary markup can carry a local fallback time. Prefer the
+        # parse that actually verified the remote occurrence's clock/offset.
+        verified = next((item for item in (candidate, existing) if item.starts_at and any(
+            fact.get("online_start") == item.starts_at.isoformat()
+            for fact in observation_facts(item.evidence.facts)
+        )), None)
+        if verified and merged.starts_at != verified.starts_at:
+            merged.starts_at, merged.ends_at = verified.starts_at, verified.ends_at
     merged.event_type = (
         candidate.event_type if candidate.event_type != EventType.UNKNOWN else existing.event_type
     )
@@ -2383,7 +2631,21 @@ def _dedupe_candidates(candidates: list[EventCandidate]) -> list[EventCandidate]
     for candidate in candidates:
         identity = event_identity_url(candidate.canonical_url)
         existing = deduped.get(identity)
-        deduped[identity] = (
-            candidate if existing is None else _merge_candidates(existing, candidate)
-        )
+        if existing is None:
+            deduped[identity] = candidate
+            continue
+        if existing.evidence.facts.get("ambiguous_online_occurrences") is True:
+            continue
+        if (existing.format == candidate.format == EventFormat.ONLINE
+                and existing.starts_at and candidate.starts_at
+                and existing.starts_at.replace(second=0, microsecond=0) != candidate.starts_at.replace(second=0, microsecond=0)
+                and existing.source_url == candidate.source_url
+                and existing.evidence.facts.get("parser") == candidate.evidence.facts.get("parser")):
+            # A series link shared by multiple occurrences is not a stable
+            # deliverable event identity. Retain the observations for review.
+            evidence = _merged_evidence(existing.evidence, candidate.evidence)
+            evidence.facts["ambiguous_online_occurrences"] = True
+            deduped[identity] = existing.model_copy(update={"starts_at": None, "ends_at": None, "evidence": evidence})
+            continue
+        deduped[identity] = _merge_candidates(existing, candidate)
     return list(deduped.values())

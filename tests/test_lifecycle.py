@@ -175,3 +175,41 @@ def test_sqlite_busy_timeout_pragma_is_set(tmp_path):
     with Session(engine) as session:
         value = session.exec(text("PRAGMA busy_timeout")).one()
         assert value[0] == 5000
+
+
+def test_start_is_idempotent_and_restart_replaces_once(monkeypatch, capsys):
+    from subprocess import CompletedProcess
+
+    calls = []
+    loaded = False
+
+    def launchctl(*args, check=True):
+        nonlocal loaded
+        calls.append(args)
+        if args[0] == "print":
+            return CompletedProcess(args, 0 if loaded else 1, "", "" if loaded else "Could not find service")
+        if args[0] == "bootstrap":
+            loaded = True
+        if args[0] == "bootout":
+            loaded = False
+        return CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(lifecycle, "_launchctl", launchctl)
+    monkeypatch.setattr(lifecycle, "install", lambda: None)
+    monkeypatch.setattr(lifecycle, "get_file_config", lambda: type("Config", (), {"server": type("Server", (), {"host": "localhost", "port": 9001})()})())
+    lifecycle.start()
+    lifecycle.start()
+    assert sum(call[0] == "bootstrap" for call in calls) == 1
+    assert not any(call[0] == "bootout" for call in calls)
+    assert "localhost:9001" in capsys.readouterr().out
+    lifecycle.restart()
+    assert sum(call[0] == "bootstrap" for call in calls) == 2
+    assert sum(call[0] == "bootout" for call in calls) == 1
+
+
+def test_start_reports_supervisor_error(monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setattr(lifecycle, "_launchctl", lambda *args, **kwargs: CompletedProcess(args, 1, "", "Permission denied"))
+    with pytest.raises(RuntimeError, match="Permission denied"):
+        lifecycle.start()

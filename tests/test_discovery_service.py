@@ -126,7 +126,7 @@ async def test_only_relevant_upcoming_bengaluru_events_can_discover_calendars(
         return True
 
     monkeypatch.setattr(service, "_calendar_links_event", verify)
-    admitted, rejected = await service._persist_verified_calendar_hints(
+    admitted, rejected, capacity_rejected = await service._persist_verified_calendar_hints(
         definition,
         [
             _hint("calendarone", relevant.canonical_url),
@@ -137,7 +137,7 @@ async def test_only_relevant_upcoming_bengaluru_events_can_discover_calendars(
         {item.canonical_url: item for item in (relevant, irrelevant, foreign, missing_time)},
     )
 
-    assert (admitted, rejected) == (1, 3)
+    assert (admitted, rejected, capacity_rejected) == (1, 3, 0)
     assert calls == [relevant.canonical_url]
     calendars = list_calendars(session)
     assert len(calendars) == 1
@@ -168,10 +168,11 @@ async def test_calendar_verification_network_attempts_are_bounded_even_on_failur
 
     monkeypatch.setattr(service, "_calendar_links_event", reject)
     hints = [_hint(f"calendar{i:02d}", event.canonical_url) for i in range(10)]
-    admitted, rejected = await service._persist_verified_calendar_hints(
+    admitted, rejected, capacity_rejected = await service._persist_verified_calendar_hints(
         definition, hints, {event.canonical_url: event}
     )
 
+    assert capacity_rejected == 0
     assert admitted == 0
     assert rejected == 10
     assert len(calls) == 3
@@ -354,4 +355,5 @@ async def test_discovered_calendar_events_use_dynamic_exact_event_refresh(
     finally:
         await service.client.aclose()
 
-    assert first == second == {"refreshed": 1, "errors": 0, "skipped": 0}
+    assert first == {"refreshed": 1, "errors": 0, "skipped": 0}
+    assert second == {"refreshed": 0, "errors": 0, "skipped": 0}

@@ -5,7 +5,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from eventfinder.config import SourceDefinition
+from eventfinder.config import SourceDefinition, SourcesRegistry
+from eventfinder.models import SourceRun
+from eventfinder.service import DiscoveryService
 from eventfinder.sources import (
     PublicPageEventSource,
     RobotsPolicy,
@@ -15,6 +17,7 @@ from eventfinder.sources import (
     parse_event_page,
 )
 from eventfinder.urls import URLSafety
+from sqlmodel import Session, select
 
 
 async def _resolver(_hostname: str) -> list[str]:
@@ -73,7 +76,7 @@ async def test_detail_windows_rotate_and_expose_failures():
 
     assert requested == ["/event0", "/event1", "/event2", "/event3", "/event4", "/event0"]
     assert first.coverage == {"next_cursor": 2, "detail_links_found": 5, "detail_attempted": 2,
-                              "detail_failed": 0, "detail_remaining": 3}
+                              "detail_failed": 0, "detail_remaining": 3, "explicit_empty": False}
     assert second.coverage["detail_failed"] == 1
     assert third.coverage["next_cursor"] == 1
     assert len(second.candidates) == 1
@@ -178,3 +181,55 @@ async def test_search_parses_calendar_only_from_hydrated_event(monkeypatch):
     assert result.coverage["detail_attempted"] == 1
     assert result.coverage["detail_failed"] == 0
     assert result.coverage["search_results_skipped"] == 2
+
+
+@pytest.mark.asyncio
+async def test_discovery_cooldown_is_shared_across_profiles_and_restart(session, config, organizers):
+    source = SourceDefinition(
+        name="city", adapter="public_page", platform="luma", url="https://luma.com/city",
+        allowed_domains=["luma.com"], detail_link_selectors=["a.event-link"],
+        max_detail_pages=3, rotate_details=True, rate_limit_seconds=0,
+    )
+    sibling = source.model_copy(update={"name": "sibling", "url": "https://luma.com/sibling"})
+    other = SourceDefinition(name="other", adapter="public_page", url="https://events.example.test/list",
+                             allowed_domains=["events.example.test"], rate_limit_seconds=0)
+    registry = SourcesRegistry(sources=[source, sibling, other])
+    calls = []
+    rate_limited = True
+    listing = "".join(f'<a class="event-link" href="/event{i}">Event</a>' for i in range(3))
+
+    def handler(request):
+        calls.append((request.url.host, request.url.path))
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /")
+        if request.url.host != "luma.com":
+            return httpx.Response(200, text="No upcoming events scheduled")
+        if request.url.path == "/city":
+            return httpx.Response(200, text=listing)
+        if request.url.path == "/event0" and rate_limited:
+            return httpx.Response(429, headers={"Retry-After": "3600"})
+        return httpx.Response(200, text=_luma_event(request.url.path[1:]))
+
+    engine = session.get_bind()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        def service():
+            return DiscoveryService(lambda: Session(engine), config, registry, organizers,
+                                    client, safety=URLSafety(_resolver))
+
+        await service().run_discovery(force=True)
+        assert [path for host, path in calls if host == "luma.com"] == ["/robots.txt", "/city", "/event0"]
+        assert ("events.example.test", "/list") in calls
+        with Session(engine) as lookup:
+            run = lookup.exec(select(SourceRun).where(SourceRun.source_name == source.name)).one()
+            assert run.coverage["detail_attempted"] == 1
+            assert run.coverage["detail_remaining"] == 2
+        calls.clear()
+        restarted = service()
+        await restarted.run_discovery(force=True)
+        assert not any(host == "luma.com" for host, _ in calls)
+        rate_limited = False
+        restarted.limiter.cooldown_set(source.url, 1)
+        await restarted.run_discovery(force=True)
+        assert [path for host, path in calls if host == "luma.com" and path.startswith("/event")] == [
+            "/event0", "/event1", "/event2",
+        ]

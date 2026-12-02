@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
-from sqlalchemy import func
 from sqlmodel import Session, select
 
 from eventfinder.models import DiscoveredCalendar, SourceDiscoveryState, SourceRun
@@ -87,6 +86,52 @@ def save_cursor(session: Session, source_name: str, cursor: int) -> None:
     session.commit()
 
 
+class CalendarCapacityError(ValueError):
+    """A verified calendar cannot currently take an active slot."""
+
+
+def _make_calendar_room(session: Session, now: datetime) -> None:
+    active = list(session.exec(
+        select(DiscoveredCalendar).where(DiscoveredCalendar.enabled.is_(True))
+        .order_by(DiscoveredCalendar.last_seen_at, DiscoveredCalendar.url)
+    ))
+    if len(active) < MAX_DISCOVERED_CALENDARS:
+        return
+    for row in active:
+        # A reverse-link verification or a recent productive collection protects
+        # a calendar. The unproductive streak must extend back at least a week
+        # to distinguish sustained inactivity from a transient upstream failure.
+        if _as_utc(row.last_seen_at) > now - timedelta(days=45):
+            continue
+        completed = select(SourceRun).where(SourceRun.source_name == row.source_name,
+                                            SourceRun.finished_at.is_not(None))
+        latest_productive = session.exec(
+            completed.where(SourceRun.fetched_count > 0, SourceRun.error.is_(None))
+            .order_by(SourceRun.finished_at.desc()).limit(1)
+        ).first()
+        recent_cutoff = now - timedelta(days=7)
+        if latest_productive and _as_utc(latest_productive.finished_at) > recent_cutoff:
+            continue
+        unproductive = completed.where(
+            (SourceRun.fetched_count == 0) | SourceRun.error.is_not(None),
+        )
+        if latest_productive:
+            unproductive = unproductive.where(SourceRun.finished_at > latest_productive.finished_at)
+        older = session.exec(unproductive.where(SourceRun.finished_at <= recent_cutoff).limit(1)).first()
+        latest = list(session.exec(
+            unproductive.where(SourceRun.finished_at >= now - timedelta(days=30))
+            .order_by(SourceRun.finished_at.desc(), SourceRun.id.desc()).limit(3)
+        ))
+        if older is None or len(latest) != 3 or _as_utc(latest[0].finished_at) < recent_cutoff:
+            continue
+        row.enabled = False
+        row.retired_at = now
+        row.retirement_reason = "No verification for 45 days and three unproductive collections spanning a week"
+        session.add(row)
+        return
+    raise CalendarCapacityError("discovered calendar limit reached")
+
+
 def upsert_calendar(
     session: Session,
     *,
@@ -104,11 +149,7 @@ def upsert_calendar(
     observed_at = _as_utc(observed_at)
     row = session.get(DiscoveredCalendar, calendar_url)
     if row is None:
-        saved_count = session.exec(
-            select(func.count()).select_from(DiscoveredCalendar)
-        ).one()
-        if saved_count >= MAX_DISCOVERED_CALENDARS:
-            raise ValueError("discovered calendar limit reached")
+        _make_calendar_room(session, observed_at)
         source_name = "auto_luma_" + hashlib.sha256(calendar_url.encode("utf-8")).hexdigest()[:12]
         row = DiscoveredCalendar(
             url=calendar_url,
@@ -119,6 +160,11 @@ def upsert_calendar(
             last_seen_at=observed_at,
         )
     else:
+        if not row.enabled:
+            if row.retired_at is not None and observed_at < _as_utc(row.retired_at) + timedelta(days=30):
+                raise CalendarCapacityError("retired calendar is still in its 30-day cooldown")
+            _make_calendar_room(session, observed_at)
+            row.enabled = True
         row.last_seen_at = max(_as_utc(row.last_seen_at), observed_at)
     session.add(row)
     session.commit()
@@ -158,26 +204,30 @@ def mark_calendar_attempt(session: Session, url: str, when: datetime) -> None:
     session.commit()
 
 
-def backfill_state_key(source_name: str, queries: list[str]) -> str:
+def backfill_state_key(source_name: str, queries: list[str], profile: dict | None = None) -> str:
     """Return state identity tied to a source's ordered search-query profile."""
 
     fingerprint = hashlib.sha256(
-        json.dumps(queries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps([queries, profile] if profile is not None else queries, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:12]
     return f"initial_search_backfill_v{INITIAL_BACKFILL_REVISION}_{source_name}_{fingerprint}"
 
 
-def backfill_progress(session: Session, source_name: str, queries: list[str]) -> dict[str, int]:
+def backfill_progress(session: Session, source_name: str, queries: list[str], profile: dict | None = None, *, state: SourceDiscoveryState | None = None, history: list[SourceRun] | None = None, batched: bool = False) -> dict[str, int]:
     """Report durable completed-query bits without changing ordinary source rotation."""
 
-    state = session.get(SourceDiscoveryState, backfill_state_key(source_name, queries))
+    if not batched:
+        state = session.get(SourceDiscoveryState, backfill_state_key(source_name, queries, profile))
     mask = max(0, state.cursor) if state else 0
-    for run in session.exec(
-        select(SourceRun).where(SourceRun.source_name == source_name)
-        .order_by(SourceRun.started_at.desc()).limit(100)
-    ).all():
+    if history is None:
+        history = [] if state else session.exec(
+            select(SourceRun).where(SourceRun.source_name == source_name)
+            .order_by(SourceRun.started_at.desc()).limit(100)
+        ).all()
+    for run in history:
         coverage = run.coverage if isinstance(run.coverage, dict) else {}
-        if coverage.get("initial_backfill_revision") != INITIAL_BACKFILL_REVISION:
+        if (coverage.get("initial_backfill_revision") != INITIAL_BACKFILL_REVISION
+                or coverage.get("profile_fingerprint") != backfill_state_key(source_name, queries, profile)):
             continue
         query = coverage.get("search_query")
         attempts = coverage.get("provider_attempts", [])

@@ -12,7 +12,7 @@ from eventfinder.discovery_store import (
 from eventfinder.domain import FetchResult
 from eventfinder.models import Event, SourceRun
 from eventfinder.repository import normalized_key
-from eventfinder.service import DiscoveryService
+from eventfinder.service import DiscoveryService, _search_profile
 from eventfinder.sources import SourceFetchError
 from sqlmodel import select
 
@@ -65,7 +65,7 @@ async def test_backfill_resumes_and_uses_separate_state_from_normal_cursor(
     assert first == {"queries_attempted": 2, "queries_completed": 2,
                      "queries_remaining": 1, "errors": 0}
     assert get_cursor(session, definition.name) == 2
-    assert get_cursor(session, backfill_state_key(definition.name, [definition.query, *definition.search_queries])) == 3
+    assert get_cursor(session, backfill_state_key(definition.name, [definition.query, *definition.search_queries], _search_profile(definition))) == 3
 
     # A new service instance resumes from persisted bits and doesn't repeat prior queries.
     resumed = _service(session, config, organizers, [definition])
@@ -141,7 +141,7 @@ async def test_failed_query_is_skipped_while_other_variants_make_progress(
         return {"errors": 0}
 
     monkeypatch.setattr(service, "_run_source", fetch)
-    save_cursor(session, backfill_state_key(definition.name, [definition.query, *definition.search_queries]), 1)
+    save_cursor(session, backfill_state_key(definition.name, [definition.query, *definition.search_queries], _search_profile(definition)), 1)
     result = await service.run_initial_backfill(max_queries=10, max_queries_per_source=3)
     assert attempts == [1, 2, 3]
     assert result == {"queries_attempted": 3, "queries_completed": 2,
@@ -186,7 +186,7 @@ async def test_backfill_uses_normal_cursor_to_reach_variants_after_repeated_fail
     assert second == {"queries_attempted": 3, "queries_completed": 2,
                       "queries_remaining": 3, "errors": 1}
     progress = backfill_progress(
-        session, definition.name, [definition.query, *definition.search_queries]
+        session, definition.name, [definition.query, *definition.search_queries], _search_profile(definition)
     )
     assert progress == {"completed": 2, "total": 5, "remaining": 3}
 

@@ -177,6 +177,7 @@ def create_demo_app(database_path: Path, *, now: datetime | None = None) -> Fast
     source_client = httpx.AsyncClient(transport=source_transport)
 
     upgrade_database(database_url)
+    scenario_now = now or datetime.now(UTC)
     app = create_app(
         database_url=database_url,
         start_scheduler=False,
@@ -188,9 +189,10 @@ def create_demo_app(database_path: Path, *, now: datetime | None = None) -> Fast
         organizers_registry=organizer_registry,
         demo_label=DEMO_LABEL,
         close_injected_clients=True,
+        clock=lambda: scenario_now,
     )
     with Session(app.state.engine) as session:
-        session.add_all(_synthetic_events(now or datetime.now(UTC)))
+        session.add_all(_synthetic_events(scenario_now))
         session.commit()
 
     app.state.demo_database_path = database_path

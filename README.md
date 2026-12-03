@@ -180,3 +180,18 @@ uncertain Telegram attempts or silent daily completions, and rolling back to
 the old source key cannot preserve multiple observations of the same URL.
 Before restoring any backup, reconcile messages sent since it was taken so
 those changes are not announced twice.
+
+## Travel location
+
+EventFinder uses Bengaluru as home unless configured otherwise. Local and hybrid events use their attendance dates in Asia/Kolkata. The dashboard's **Local events** section and `/api/events?section=local` show the venues that match those dates. `section=bengaluru` still shows eligible Bengaluru events only.
+
+The [example itinerary](config/travel.example.yaml) uses fictional dates and is inactive. To preview its effect before enabling or resuming Telegram, run from the repository root:
+
+```sh
+uv run python -m eventfinder.travel_preview data/eventfinder.sqlite3 \
+  --itinerary config/travel.example.yaml
+```
+
+The command uses a temporary SQLite copy, reports saved rows near both boundaries, and sends nothing. Sparse results may mean the saved database has no coverage on those dates; the NCR search starts when the discovery horizon reaches the trip.
+
+When ready to activate, copy the example to `config/travel.local.yaml`, enter your dates, and restart the service so it loads the new configuration. To amend or cancel it, edit or remove that local file and restart again. Startup discovery and the next digest revalidate saved rows. Keep the existing database: no migration, reset, or deletion of delivery history is needed. Your home region resumes automatically for events starting the day after each window ends.

@@ -10,7 +10,8 @@ from zoneinfo import ZoneInfo
 import httpx
 from sqlmodel import Session, select
 
-from eventfinder.config import FileConfig, OrganizersRegistry, Settings
+from eventfinder.config import FileConfig, OrganizersRegistry, Settings, get_file_config
+from eventfinder.location import local_region_decision
 from eventfinder.models import DigestDelivery, DigestRun, Event, EventChange, utcnow
 from eventfinder.repository import (
     mark_changes_digested,
@@ -82,10 +83,37 @@ def _urgency(event: Event, now: datetime | None = None) -> int:
     return 4 if seconds <= 2 * 86400 else 2 if seconds <= 7 * 86400 else 0
 
 
-def _event_order(item: tuple[Event, list[EventChange]], now: datetime | None = None) -> tuple:
+def _event_order(item: tuple[Event, list[EventChange]], now: datetime | None, config: FileConfig) -> tuple:
     event, _ = item
-    bengaluru = int(event.format != "online" and any(x in " ".join(filter(None, [event.city, event.venue])).casefold() for x in ("bengaluru", "bangalore", "blr")))
-    return (-_urgency(event, now), -bengaluru, -event.score, _as_utc(event.starts_at).timestamp() if event.starts_at else float("inf"), event.title.casefold())
+    local = event.format != "online" and local_region_decision(
+        config.policy, event.city, event.venue, event.starts_at, event.ends_at, country=event.country
+    )[1] is None
+    return (-_urgency(event, now), -int(local), -event.score, _as_utc(event.starts_at).timestamp() if event.starts_at else float("inf"), event.title.casefold())
+
+
+def _previous_location_allowed(event: Event, change: EventChange, config: FileConfig) -> bool:
+    """Check the facts that a frozen message may still display after a reversal."""
+    if event.format == "online":
+        return True
+    city, venue, start, end = event.city, event.venue, event.starts_at, event.ends_at
+    if change.change_type == "schedule":
+        try:
+            previous = datetime.fromisoformat(change.old_value) if change.old_value else None
+        except ValueError:
+            return False
+        if start and _as_utc(start).isoformat() == change.new_value:
+            start = previous
+        elif (end and _as_utc(end).isoformat() == change.new_value) or change.new_value is None:
+            end = previous
+        else:
+            return False
+    elif change.new_value == city:
+        city = change.old_value
+    elif change.new_value == venue:
+        venue = change.old_value
+    else:
+        return False
+    return local_region_decision(config.policy, city, venue, start, end, country=event.country)[1] is None
 
 
 def _time(value: datetime | None) -> str:
@@ -230,7 +258,7 @@ class DigestService:
     def __init__(self, session_factory, sender: TelegramSender | None, limit: int = 10, *,
                  config: FileConfig | None = None, organizers: OrganizersRegistry | None = None):
         self.session_factory, self.sender, self.limit = session_factory, sender, limit
-        self.config, self.organizers = config, organizers
+        self.config, self.organizers = config or get_file_config(), organizers
         self._delivery_lock = asyncio.Lock()
 
     def _notification_allowed(self, session, event, change, now):
@@ -263,14 +291,13 @@ class DigestService:
     def _run_pairs(session: Session, run: DigestRun) -> list[tuple[EventChange, Event]]:
         pairs = []
         for change_id in run.event_change_ids:
-            change = session.get(EventChange, change_id)
-            event = session.get(Event, change.event_id) if change else None
+            change = session.get(EventChange, change_id, populate_existing=True)
+            event = session.get(Event, change.event_id, populate_existing=True) if change else None
             if change and event:
                 pairs.append((change, event))
         return pairs
 
-    @staticmethod
-    def _group(pairs: list[tuple[EventChange, Event]], limit: int, now: datetime | None = None,
+    def _group(self, pairs: list[tuple[EventChange, Event]], limit: int, now: datetime | None = None,
                *, carried_formats: frozenset[bool] = frozenset()) -> list[tuple[Event, list[EventChange]]]:
         by_event: dict[int, tuple[Event, list[EventChange]]] = {}
         for change, event in pairs:
@@ -278,7 +305,7 @@ class DigestService:
         def is_update(item):
             return all(change.change_type != "new_event" for change in item[1])
 
-        ordered = sorted(by_event.values(), key=lambda item: (not is_update(item), _event_order(item, now)))
+        ordered = sorted(by_event.values(), key=lambda item: (not is_update(item), _event_order(item, now, self.config)))
         selected = ordered[:limit]
         if not selected or (limit < 2 and not carried_formats):
             return selected
@@ -633,6 +660,9 @@ class DigestService:
             session.add(delivery)
             session.commit()
             self._mark_completed_changes(session, run, deliveries)
+            # A discovery refresh can commit while the Telegram request is
+            # in flight. Recheck remaining chunks against the latest rows.
+            self._sanitize_deliveries(session, run, deliveries, now)
         uncertain_ids = self._uncertain_change_ids(session)
         pending = [d for d in deliveries if not d.sent_at and d.body and d.outcome != "unknown"
                    and not set(d.event_change_ids if d.event_change_ids is not None
@@ -683,7 +713,10 @@ class DigestService:
                 return await self._resume(
                     session,
                     unfinished,
-                    self._group(self._run_pairs(session, unfinished), self.limit, now),
+                    self._group([
+                        (change, event) for change, event in self._run_pairs(session, unfinished)
+                        if change.digested_at is None and self._notification_allowed(session, event, change, now)
+                    ], self.limit, now),
                     now,
                 )
             current_run = self._run_for_date(session, digest_date)
@@ -734,19 +767,41 @@ class DigestService:
                   and delivery.outcome not in {"unknown", "in_flight"}
                   and not set(delivery.event_change_ids if delivery.event_change_ids is not None
                               else run.event_change_ids) & uncertain_ids]
-        if not any(set(delivery.event_change_ids if delivery.event_change_ids is not None
-                       else run.event_change_ids) - allowed for delivery in unsent):
+        invalid = any(set(delivery.event_change_ids if delivery.event_change_ids is not None
+                          else run.event_change_ids) - allowed for delivery in unsent)
+        attributed_ids = {change_id for delivery in unsent for change_id in (
+            delivery.event_change_ids if delivery.event_change_ids is not None else run.event_change_ids
+        )}
+        events = {event.id: event for change, event in pairs if change.id in attributed_ids & allowed}
+        reversals = {(change.event_id, change.change_type, change.new_value, change.old_value)
+                     for change, _ in pairs if change.id in attributed_ids}
+        moves = session.exec(select(EventChange).where(
+            EventChange.event_id.in_(events), EventChange.change_type.in_(["venue", "schedule"]),
+            EventChange.id > max(run.event_change_ids, default=0),
+        )).all() if events else []
+        moved = any(
+            (change.event_id, change.change_type, change.old_value, change.new_value) not in reversals
+            or not _previous_location_allowed(events[change.event_id], change, self.config)
+            for change in moves
+        )
+        if not (invalid or moved or self.config.policy.travel_windows):
             return
         ids = {change_id for delivery in unsent for change_id in (
             delivery.event_change_ids if delivery.event_change_ids is not None else run.event_change_ids
         )}
         valid = [(change, event) for change, event in pairs
                  if change.id in ids & allowed]
-        chunks = _digest_chunks(self._group(valid, self.limit, now)) if valid else []
+        chunks = _digest_chunks(self._group(valid, len({event.id for _, event in valid}), now)) if valid else []
         for index, delivery in enumerate(unsent):
-            delivery.body, delivery.event_change_ids = chunks[index] if index < len(chunks) else ("", [])
+            updated = chunks[index] if index < len(chunks) else ("", [])
+            if (delivery.body, delivery.event_change_ids) == updated:
+                continue
+            previous_ids = delivery.event_change_ids if delivery.event_change_ids is not None else run.event_change_ids
+            membership_changed = set(previous_ids) != set(updated[1])
+            delivery.body, delivery.event_change_ids = updated
             delivery.error = "Revalidated notification policy"
-            delivery.attempt_count, delivery.next_attempt_at = 0, None
+            if membership_changed:
+                delivery.attempt_count, delivery.next_attempt_at = 0, None
             session.add(delivery)
         next_index = max((delivery.chunk_index for delivery in deliveries), default=-1) + 1
         for index, (body, change_ids) in enumerate(chunks[len(unsent):]):

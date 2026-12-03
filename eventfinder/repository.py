@@ -30,6 +30,15 @@ from eventfinder.domain import (
     has_required_admission_charge,
     observation_facts,
 )
+from eventfinder.location import (
+    LEGACY_LOCATION_REJECTION,
+    LOCATION_REJECTION,
+    UNVERIFIED_LOCATION,
+    ambiguous_physical_location,
+    city_from_venue,
+    local_region_decision,
+    venue_region,
+)
 from eventfinder.models import (
     DigestDelivery,
     DigestRun,
@@ -41,9 +50,10 @@ from eventfinder.models import (
 )
 from eventfinder.policy import (
     Assessment,
-    location_allowed,
+    local_recovery_score,
     match_organizer,
     notification_policy_violation,
+    trusted_online,
 )
 from eventfinder.urls import (
     meetup_event_identity_url,
@@ -51,10 +61,7 @@ from eventfinder.urls import (
     same_event_destination,
 )
 
-# Mirrors the alias set in policy.BENGALURU_PATTERN (kept independent so this
-# module can build a SQL-level, case-insensitive LIKE predicate over the
-# stored city/venue columns rather than re-matching free text in Python).
-BENGALURU_ALIASES = ("bengaluru", "bangalore", "blr")
+LOCATION_HOLDS = (LOCATION_REJECTION, UNVERIFIED_LOCATION, LEGACY_LOCATION_REJECTION)
 
 MATERIAL_FIELDS = {
     "registration_state": "registration_state",
@@ -64,6 +71,7 @@ MATERIAL_FIELDS = {
     "starts_at": "schedule",
     "ends_at": "schedule",
     "venue": "venue",
+    "city": "venue",
     "format": "format",
     "registration_deadline": "registration_deadline",
     "price_status": "price",
@@ -152,16 +160,31 @@ def _legacy_unverified_free(session: Session, event: Event) -> bool:
 def event_policy_violation(session: Session, event: Event, config: FileConfig | None = None,
                            now: datetime | None = None, *, check_time: bool = True,
                            organizers: OrganizersRegistry | None = None) -> tuple[str, str] | None:
+    config = config or get_file_config()
     candidate = stored_candidate(event)
-    observations = session.exec(select(EventSource).where(EventSource.event_id == event.id)).all()
+    observations = session.exec(select(EventSource).where(EventSource.event_id == event.id)
+                                .execution_options(populate_existing=True)).all()
     candidate.evidence.facts["merged_observations"] = [{"facts": source.evidence} for source in observations]
-    violation = notification_policy_violation(candidate, config or get_file_config(),
+    violation = notification_policy_violation(candidate, config,
                                               _as_utc(now or utcnow()), check_time=check_time)
     if violation:
         return violation
-    registry = organizers or get_organizers_registry()
-    organizer = match_organizer(candidate, registry)
-    if not location_allowed(candidate, organizer):
+    if candidate.format != EventFormat.ONLINE:
+        if any(
+            _as_utc(source.observed_at) >= _as_utc(event.last_seen_at)
+            and same_event_destination(source.source_url, event.canonical_url)
+            and TRUST_RANK.get(source.evidence.get("organizer_trust", event.organizer_trust), 0)
+            >= TRUST_RANK.get(event.organizer_trust, 0)
+            and any(ambiguous_physical_location(fact) for fact in observation_facts(source.evidence))
+            for source in observations
+        ):
+            return "rejected", UNVERIFIED_LOCATION
+        _, reason = local_region_decision(
+            config.policy, event.city, event.venue, event.starts_at, event.ends_at, country=event.country
+        )
+        if reason:
+            return "rejected", reason
+    elif not trusted_online(match_organizer(candidate, registry := organizers or get_organizers_registry())):
         # A saved profile alone cannot establish organizer trust. Require an
         # observation that verified this organizer on this same event.
         verified_profile = any(
@@ -169,14 +192,35 @@ def event_policy_violation(session: Session, event: Event, config: FileConfig | 
             and (match := match_organizer(
                 candidate.model_copy(update={"source_name": source.source_name}), registry
             )).name == source.evidence["organizer_identity"]
-            and location_allowed(candidate, match)
+            and trusted_online(match)
             for source in observations
         )
         if not verified_profile:
-            return "rejected", "Not Bengaluru or trusted global online"
+            return "rejected", LEGACY_LOCATION_REJECTION
     if _legacy_unverified_free(session, event):
         return "needs_review", "Legacy free admission lacks event-specific evidence"
     return None
+
+
+def _location_held(event: Event) -> bool:
+    return event.status == "rejected" and event.format != "online" and event.relevance_reason in LOCATION_HOLDS
+
+
+def _location_held_filter():
+    return ((Event.status == "rejected") & (Event.format != "online")
+            & Event.relevance_reason.in_(LOCATION_HOLDS))
+
+
+def _recover_location_score(session: Session, event: Event, config: FileConfig,
+                            now: datetime, organizers: OrganizersRegistry | None) -> int | None:
+    if event.registration_state in TERMINAL_STATES:
+        return None
+    if local_region_decision(config.policy, event.city, event.venue, event.starts_at, event.ends_at, country=event.country)[1]:
+        return None
+    if event_policy_violation(session, event, config, now, organizers=organizers):
+        return None
+    return local_recovery_score(stored_candidate(event), config, now, event.organizer_trust,
+                                classified=bool(event.ai_provenance))
 
 
 def revalidate_notification_policy(session: Session, config: FileConfig | None = None,
@@ -184,9 +228,20 @@ def revalidate_notification_policy(session: Session, config: FileConfig | None =
                                    organizers: OrganizersRegistry | None = None) -> dict[str, int]:
     """Recheck saved facts without fetching sources, classifying, or sending."""
 
+    config = config or get_file_config()
+    now = _as_utc(now or utcnow())
     counts = {"checked": 0, "needs_review": 0, "rejected": 0}
-    for event in session.exec(select(Event).where(Event.status == "eligible")).all():
+    recoverable = _location_held_filter() & (func.coalesce(Event.ends_at, Event.starts_at) >= now)
+    for event in session.exec(select(Event).where(or_(Event.status == "eligible", recoverable))).all():
         counts["checked"] += 1
+        if _location_held(event):
+            score = _recover_location_score(session, event, config, now, organizers)
+            if score is not None:
+                event.status, event.relevance_reason = "eligible", "Technical event matching location and time policy"
+                event.score, event.price_status, event.updated_at = score, "free", now
+                session.add(event)
+                counts["restored"] = counts.get("restored", 0) + 1
+            continue
         violation = event_policy_violation(session, event, config, now, organizers=organizers)
         if not violation:
             if event.price_status != "free":
@@ -367,7 +422,7 @@ def find_existing(session: Session, candidate: EventCandidate, *,
         # while respecting distinct authoritative platform identities.
         registry = organizers or get_organizers_registry()
         incoming = match_organizer(candidate, registry)
-        if not candidate.starts_at or not location_allowed(candidate, incoming):
+        if not candidate.starts_at or not trusted_online(incoming):
             return None
         title = re.sub(r"[^\w]+", "", candidate.title.casefold())
         minute = candidate.starts_at.replace(second=0, microsecond=0)
@@ -458,6 +513,16 @@ def _merge_candidate(
         and (event.price_status == "paid" or has_explicit_paid_price(event.price_text))
         and free_only_from_meetup_fee_settings(candidate)
     )
+    if _candidate_trust_wins(event, assessment) and same_event_destination(event.canonical_url, candidate.canonical_url):
+        # Don't inherit a city from the old venue (or a venue from the old
+        # city) when the authoritative event page reports a move.
+        if candidate.venue and event.venue and candidate.venue != event.venue and not candidate.city:
+            event.city = None
+        if candidate.city and event.city and candidate.city.casefold() != event.city.casefold() and not candidate.venue:
+            event.venue = None
+        if (candidate.starts_at and event.starts_at and _as_utc(candidate.starts_at) != _as_utc(event.starts_at)
+                and not candidate.ends_at):
+            event.ends_at = None
     _merge_scalar(event, "title", candidate.title, assessment)
     for field, value in (
         ("organizer", candidate.organizer), ("description", candidate.description),
@@ -473,6 +538,11 @@ def _merge_candidate(
         ):
             continue
         _merge_scalar(event, field, value, assessment)
+    if (assessment.reason == UNVERIFIED_LOCATION
+            and _candidate_trust_wins(event, assessment)
+            and same_event_destination(event.canonical_url, candidate.canonical_url)
+            and any(ambiguous_physical_location(fact) for fact in observation_facts(candidate.evidence.facts))):
+        event.city = event.venue = None
     # Rejected weaker evidence cannot fill policy-sensitive gaps in an
     # accepted event while its lifecycle rejection is deliberately ignored.
     if trusted_rejection:
@@ -617,11 +687,11 @@ def _refresh_provenance(
 def upsert_candidate(session: Session, candidate: EventCandidate, assessment: Assessment,
                      config: FileConfig | None = None, *, now: datetime | None = None,
                      organizers: OrganizersRegistry | None = None) -> tuple[Event | None, list[EventChange], bool]:
-    """Persist accepted/reviewed candidates and only existing rejected candidates."""
+    """Retain location holds for later itinerary changes without notifying."""
     now = _as_utc(now or utcnow())
     organizers = organizers or get_organizers_registry()
     event = find_existing(session, candidate, organizers=organizers)
-    if event is None and assessment.status == "rejected":
+    if event is None and assessment.status == "rejected" and assessment.reason != LOCATION_REJECTION:
         return None, [], False
     created = event is None
     applied_restrictions: set[str] = set()
@@ -656,6 +726,11 @@ def upsert_candidate(session: Session, candidate: EventCandidate, assessment: As
         for field, kind in MATERIAL_FIELDS.items():
             old_value = _text_value(old_values[field])
             new_value = _text_value(getattr(event, field))
+            if field == "city" and (
+                city_from_venue(old_value or _text_value(old_values["venue"]))
+                == city_from_venue(new_value or event.venue)
+            ):
+                continue
             if old_value == new_value or (
                 field == "registration_url" and same_event_destination(old_value, new_value)
             ):
@@ -717,9 +792,14 @@ def _phrase_match(needle: str, haystack: str) -> bool:
     return bool(re.search(rf"(?<!\w){re.escape(needle.casefold())}(?!\w)", haystack.casefold()))
 
 
-def list_events(session: Session, *, text: str | None = None, topic: str | None = None, event_type: str | None = None, event_types: list[str] | None = None, organizer: str | None = None, event_format: str | None = None, registration_state: str | None = None, source: str | None = None, start_after: datetime | None = None, start_before: datetime | None = None, start_before_exclusive: bool = False, opened_after: datetime | None = None, opened_before: datetime | None = None, bengaluru_only: bool = False, status: str | None = None, limit: int = 100, offset: int = 0, now: datetime | None = None) -> list[Event]:
+def list_events(session: Session, *, text: str | None = None, topic: str | None = None, event_type: str | None = None, event_types: list[str] | None = None, organizer: str | None = None, event_format: str | None = None, registration_state: str | None = None, source: str | None = None, start_after: datetime | None = None, start_before: datetime | None = None, start_before_exclusive: bool = False, opened_after: datetime | None = None, opened_before: datetime | None = None, bengaluru_only: bool = False, local_only: bool = False, status: str | None = None, limit: int = 100, offset: int = 0, now: datetime | None = None, config: FileConfig | None = None, organizers: OrganizersRegistry | None = None, demo: bool = False) -> list[Event]:
     now = _as_utc(now or utcnow())
-    statement = select(Event).where(Event.status == (status or "eligible"))
+    config = config or get_file_config()
+    recommendations = status in (None, "eligible")
+    status_filter = Event.status == (status or "eligible")
+    if recommendations:
+        status_filter = or_(status_filter, _location_held_filter())
+    statement = select(Event).where(status_filter)
     if text:
         statement = statement.where((Event.title.ilike(f"%{text}%")) | (Event.description.ilike(f"%{text}%")))
     if event_type:
@@ -741,16 +821,13 @@ def list_events(session: Session, *, text: str | None = None, topic: str | None 
         opening = func.coalesce(Event.registration_opened_at, Event.first_observed_open_at)
         statement = statement.where(opening >= _as_utc(opened_after),
                                     opening <= _as_utc(opened_before or now))
-    if bengaluru_only:
-        statement = statement.where(
-            Event.format != "online",
-            or_(*(or_(Event.city.ilike(f"%{alias}%"), Event.venue.ilike(f"%{alias}%")) for alias in BENGALURU_ALIASES))
-        )
+    if bengaluru_only or local_only:
+        statement = statement.where(Event.format != "online")
     statement = statement.where(or_(func.coalesce(Event.ends_at, Event.starts_at) == None, func.coalesce(Event.ends_at, Event.starts_at) >= now))  # noqa: E711
     if source:
         statement = statement.where(Event.id.in_(select(EventSource.event_id).where(EventSource.source_name.ilike(f"%{source}%"))))
     statement = statement.order_by(Event.score.desc(), Event.starts_at.asc().nulls_last(), Event.id.asc())
-    if not topic:
+    if not (topic or recommendations or bengaluru_only):
         return list(session.exec(statement.offset(offset).limit(limit)).all())
     # Phrase matching retains its exact Python semantics while reading bounded batches.
     matches = []
@@ -762,8 +839,25 @@ def list_events(session: Session, *, text: str | None = None, topic: str | None 
             break
         scanned += len(batch)
         for event in batch:
-            if not _phrase_match(topic, " ".join([event.title, event.description or "", *event.topics])):
+            if topic and not _phrase_match(topic, " ".join([event.title, event.description or "", *event.topics])):
                 continue
+            if bengaluru_only and venue_region(event.city, event.venue) != "bengaluru":
+                continue
+            if recommendations:
+                if event.registration_state in TERMINAL_STATES:
+                    continue
+                if _location_held(event):
+                    score = _recover_location_score(session, event, config, now, organizers)
+                    if score is None:
+                        continue
+                    # Reflect the current itinerary without updating persisted
+                    # status from a read-only request.
+                    event = event.model_copy(update={
+                        "status": "eligible", "price_status": "free", "score": score,
+                        "relevance_reason": "Technical event matching location and time policy",
+                    })
+                elif not demo and event_policy_violation(session, event, config, now, organizers=organizers):
+                    continue
             if remaining_offset:
                 remaining_offset -= 1
             else:

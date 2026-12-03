@@ -107,6 +107,19 @@ sources:
     priority: false
     cadence_hours: 6
     rate_limit_seconds: 5
+  - name: luma_delhi_ncr_search
+    adapter: search
+    platform: luma
+    discovery_region: delhi_ncr
+    search_detail_pages: 4
+    query: Luma Delhi developer workshop
+    search_queries:
+      - Luma Gurugram Gurgaon AI engineering meetup
+      - Luma Noida Greater Noida hackathon
+      - Luma Ghaziabad Faridabad developer meetup
+    allowed_domains: [luma.com]
+    cadence_hours: 6
+    rate_limit_seconds: 5
   - name: hackathons_bengaluru_search
     adapter: search
     search_detail_pages: 4

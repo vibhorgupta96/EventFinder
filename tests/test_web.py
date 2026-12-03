@@ -52,7 +52,7 @@ def _dated_app(tmp_path):
         for title, starts_at in times.items():
             session.add(Event(
                 title=title, canonical_url=f"https://events.example.test/{title}",
-                normalized_key=title, starts_at=starts_at, status="eligible",
+                normalized_key=title, starts_at=starts_at, city="Bengaluru", price_text="Free admission", status="eligible",
             ))
         session.commit()
     return app, day, midnight
@@ -370,7 +370,7 @@ def test_pagination_reaches_tied_events_once(tmp_path):
     with Session(app.state.engine) as session:
         for number in range(210):
             session.add(Event(title=f"Tie {number}", canonical_url=f"https://events.example.test/tie/{number}",
-                              normalized_key=f"tie-{number}", starts_at=midnight, status="eligible"))
+                              normalized_key=f"tie-{number}", starts_at=midnight, city="Bengaluru", price_text="Free admission", status="eligible"))
         session.commit()
     with TestClient(app) as client:
         seen = []
@@ -442,7 +442,7 @@ def test_opened_section_uses_explicit_date_and_configured_window(tmp_path, confi
             ("First observed yesterday", None, now - timedelta(days=1)),
         ]:
             session.add(Event(title=title, canonical_url=f"https://example.test/{title.replace(' ', '-')}",
-                              normalized_key=title, starts_at=now + timedelta(days=8),
+                              normalized_key=title, city="Bengaluru", price_text="Free admission", starts_at=now + timedelta(days=8),
                               registration_opened_at=opened, first_observed_open_at=observed))
         session.commit()
     with TestClient(app) as client:
@@ -457,7 +457,7 @@ def test_legacy_generated_summary_is_not_rendered(tmp_path):
     app = create_app(database_url=database_url, start_scheduler=False)
     with Session(app.state.engine) as session:
         session.add(Event(title="AI Engineering Workshop", canonical_url="https://example.test/workshop",
-                          normalized_key="workshop", starts_at=now + timedelta(days=8),
+                          normalized_key="workshop", city="Bengaluru", price_text="Free admission", starts_at=now + timedelta(days=8),
                           description="An engineering workshop using source evidence.",
                           concise_summary="Fictional Plaza with Asha Fake, entry ₹999"))
         session.commit()

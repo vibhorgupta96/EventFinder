@@ -10,7 +10,7 @@
   <body>
     <header class="hero">
       <div><p class="eyebrow">LOCAL · READ-ONLY</p><h1>EventFinder</h1></div>
-      <p>Technical talks, hands-on events, and hackathons in Bengaluru — plus trusted global online sessions.</p>
+      <p>Technical talks, hands-on events, and hackathons near you, plus trusted global online sessions.</p>
     </header>
     <main>
       {% if demo_label %}<p class="demo-banner" role="status">{{ demo_label }}</p>{% endif %}
@@ -31,7 +31,7 @@
       {% for name, events in sections.items() %}
       <section class="event-section">
         <h2>{{ name }} <span>{{ events | length }}</span></h2>
-        <p class="small">Showing up to {{ section_limit }} events. <a class="section-link" href="/api/events?section={{ {'Upcoming': 'upcoming', 'Registration opened': 'opened', 'Online': 'online', 'Bengaluru': 'bengaluru', 'Hackathons': 'hackathons', 'Needs review': 'review'}[name] }}">See all results</a></p>
+        <p class="small">Showing up to {{ section_limit }} events. <a class="section-link" href="/api/events?section={{ {'Upcoming': 'upcoming', 'Registration opened': 'opened', 'Online': 'online', 'Local events': 'local', 'Hackathons': 'hackathons', 'Needs review': 'review'}[name] }}">See all results</a></p>
         {% if events %}
         <div class="cards" data-events="{{ events | tojson | forceescape }}">
           {% for event in events %}

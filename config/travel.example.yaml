@@ -1,0 +1,6 @@
+# Copy to travel.local.yaml only when ready to activate this itinerary.
+home_region: bengaluru
+travel_windows:
+  - start_date: 2031-01-08
+    end_date: 2031-01-28
+    region: delhi_ncr

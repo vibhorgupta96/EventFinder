@@ -27,7 +27,8 @@ from eventfinder.discovery_store import (
     save_cursor,
     upsert_calendar,
 )
-from eventfinder.domain import EventCandidate
+from eventfinder.domain import EventCandidate, EventFormat
+from eventfinder.location import discovery_region_active, local_region_decision
 from eventfinder.models import (
     DiscoveredCalendar,
     Event,
@@ -41,9 +42,9 @@ from eventfinder.policy import (
     _topic_match,
     _within_window,
     assess_candidate,
-    is_bengaluru,
 )
 from eventfinder.repository import (
+    _location_held_filter,
     _previously_notified,
     expire_past_events,
     find_existing,
@@ -123,7 +124,9 @@ def _calendar_discovery_relevant(candidate: EventCandidate, config: FileConfig, 
     return (
         visibility_end >= now
         and _within_window(candidate, config, now)
-        and is_bengaluru(candidate)
+        and candidate.format != EventFormat.ONLINE
+        and local_region_decision(config.policy, candidate.city, candidate.venue,
+                                  candidate.starts_at, candidate.ends_at, country=candidate.country)[1] is None
         and _topic_match(candidate, config)
         and not _excluded(candidate, config)
         and not _ineligible(candidate)
@@ -357,6 +360,15 @@ class DiscoveryService:
             return True
         return False
 
+    def _discovery_active(self, definition: SourceDefinition, now: datetime) -> bool:
+        return definition.enabled and (
+            definition.discovery_region is None
+            or discovery_region_active(definition.discovery_region, self.config.policy, now)
+        )
+
+    def active_source_definitions(self, now: datetime) -> list[SourceDefinition]:
+        return [item for item in self.sources.sources if self._discovery_active(item, now)]
+
     def _should_run(self, definition: SourceDefinition, force: bool) -> bool:
         if definition.url and self._origin_is_cooling(definition.url):
             return False
@@ -385,8 +397,8 @@ class DiscoveryService:
         with self.session_factory() as session:
             revalidate_notification_policy(session, self.config, now, organizers=self.organizers)
             totals["expired"] = expire_past_events(session, now)
-        for definition in self.sources.sources:
-            if not definition.enabled or not self._should_run(definition, force):
+        for definition in self.active_source_definitions(now):
+            if not self._should_run(definition, force):
                 continue
             totals["sources"] += 1
             result = await self._run_source(definition)
@@ -401,7 +413,8 @@ class DiscoveryService:
     def initial_backfill_progress(self) -> dict[str, dict[str, int]]:
         """Read progress for the currently configured enabled search sources."""
         with self.session_factory() as session:
-            return backfill_progress_for_definitions(session, self.sources.sources)
+            now = datetime.now(UTC)
+            return backfill_progress_for_definitions(session, self.active_source_definitions(now))
 
     async def run_initial_backfill(
         self, max_queries: int = 12, max_queries_per_source: int = 3, max_seconds: float = 300
@@ -411,10 +424,11 @@ class DiscoveryService:
             raise ValueError("backfill limits must be non-negative")
         deadline = time.monotonic() + max_seconds
         attempted = completed = errors = 0
+        now = datetime.now(UTC)
         profiles = [
             (definition, [definition.query, *definition.search_queries])
-            for definition in self.sources.sources
-            if definition.enabled and definition.adapter == "search" and definition.query
+            for definition in self.active_source_definitions(now)
+            if definition.adapter == "search" and definition.query
         ]
         # Failures from the immediately preceding normal discovery belong to
         # this invocation only; a later standalone or scheduled invocation retries them.
@@ -878,13 +892,12 @@ class DiscoveryService:
                 ).all()
             )
             review = list(session.exec(select(Event).where(
-                Event.status == "needs_review",
-                Event.relevance_reason.in_([
+                ((Event.status == "needs_review") & Event.relevance_reason.in_([
                     "Free admission is not verified",
                     "Legacy free admission lacks event-specific evidence",
                     "Online attendance and start time are not verified",
                     "Online agenda lacks a concrete engineering subject or activity",
-                ]),
+                ])) | _location_held_filter(),
                 Event.starts_at >= now,
                 Event.starts_at <= now + timedelta(days=self.config.policy.newly_opened_extended_days),
             )).all())

@@ -55,9 +55,9 @@ ENABLED_NEW_SOURCE_NAMES = tuple(
 
 def test_builtin_source_registry_keeps_deferred_contracts_out_of_active_coverage():
     registry = get_sources_registry()
-    assert len(registry.sources) == 40
+    assert len(registry.sources) == 41
     assert {source.name for source in registry.sources}.issuperset(NEW_SOURCE_NAMES)
-    enabled_names = {source.name for source in registry.sources if source.enabled}
+    enabled_names = {source.name for source in registry.sources if source.enabled and source.discovery_region is None}
     assert len(enabled_names) == 35
     assert "meetup_bengaluru" not in enabled_names
     assert DEFERRED_SOURCE_NAMES.isdisjoint(enabled_names)

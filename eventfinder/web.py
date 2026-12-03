@@ -108,16 +108,20 @@ def _event_payload(event: Event) -> dict[str, object]:
     }
 
 
-def _sections(session: Session, limit: int, opened_days: int, now: datetime) -> dict[str, list[Event]]:
+def _sections(session: Session, config: FileConfig, organizers: OrganizersRegistry,
+              now: datetime, *, demo: bool) -> dict[str, list[Event]]:
+    filters = {"limit": config.policy.dashboard_limit, "now": now, "config": config,
+               "organizers": organizers, "demo": demo}
     return {
-        "Upcoming": list_events(session, limit=limit, now=now),
-        "Registration opened": list_events(session, opened_after=now - timedelta(days=opened_days), opened_before=now, limit=limit, now=now),
-        "Online": list_events(session, event_format="online", limit=limit, now=now),
-        "Bengaluru": list_events(session, bengaluru_only=True, limit=limit, now=now),
-        "Hackathons": list_events(
-            session, event_types=["hackathon", "buildathon", "competition"], limit=limit, now=now
+        "Upcoming": list_events(session, **filters),
+        "Registration opened": list_events(
+            session, opened_after=now - timedelta(days=config.policy.registration_opened_days),
+            opened_before=now, **filters,
         ),
-        "Needs review": list_events(session, status="needs_review", limit=limit, now=now),
+        "Online": list_events(session, event_format="online", **filters),
+        "Local events": list_events(session, local_only=True, **filters),
+        "Hackathons": list_events(session, event_types=["hackathon", "buildathon", "competition"], **filters),
+        "Needs review": list_events(session, status="needs_review", **filters),
     }
 
 
@@ -358,10 +362,10 @@ def create_app(
     def dashboard(request: Request):
         with session_factory() as session:
             now = clock()
-            sections = _sections(session, file_config.policy.dashboard_limit,
-                                 file_config.policy.registration_opened_days, now)
-            health = _source_health_view(session, sources.sources)
-            coverage = _discovery_coverage(session, sources.sources, health, now)
+            sections = _sections(session, file_config, organizers, now, demo=demo_label is not None)
+            active = discovery.active_source_definitions(now)
+            health = _source_health_view(session, active)
+            coverage = _discovery_coverage(session, active, health, now)
         return templates.TemplateResponse(
             request,
             "dashboard.html",
@@ -387,7 +391,7 @@ def create_app(
         start_before: str | None = None,
         status: str | None = Query(default=None, pattern="^(eligible|needs_review)$"),
         offset: int = Query(default=0, ge=0),
-        section: str | None = Query(default=None, pattern="^(upcoming|opened|online|bengaluru|hackathons|review)$"),
+        section: str | None = Query(default=None, pattern="^(upcoming|opened|online|local|bengaluru|hackathons|review)$"),
     ):
         after, _ = _date_bound(start_after)
         before, before_exclusive = _date_bound(start_before, end_of_day=True)
@@ -400,6 +404,7 @@ def create_app(
                 event_type=event_type,
                 event_types=["hackathon", "buildathon", "competition"] if section == "hackathons" else None,
                 bengaluru_only=section == "bengaluru",
+                local_only=section == "local",
                 opened_after=now - timedelta(days=file_config.policy.registration_opened_days) if section == "opened" else None,
                 opened_before=now if section == "opened" else None,
                 organizer=organizer,
@@ -413,6 +418,9 @@ def create_app(
                 limit=file_config.policy.dashboard_limit + 1,
                 offset=offset,
                 now=now,
+                config=file_config,
+                organizers=organizers,
+                demo=demo_label is not None,
             )
         page_size = file_config.policy.dashboard_limit
         return {"events": [_event_payload(event) for event in events[:page_size]],
@@ -421,8 +429,10 @@ def create_app(
     @app.get("/api/sources")
     def sources_api():
         with session_factory() as session:
-            health = _source_health_view(session, sources.sources)
-            coverage = _discovery_coverage(session, sources.sources, health, clock())
+            now = clock()
+            active = discovery.active_source_definitions(now)
+            health = _source_health_view(session, active)
+            coverage = _discovery_coverage(session, active, health, now)
             return {"sources": health, "discovery_coverage": coverage}
 
     @app.get("/api/delivery-uncertain")
@@ -436,8 +446,9 @@ def create_app(
         try:
             with session_factory() as session:
                 session.exec(select(Event.id).limit(1)).first()
-                health = _source_health_view(session, sources.sources)
-                discovery_coverage = _discovery_coverage(session, sources.sources, health, now)
+                active = discovery.active_source_definitions(now)
+                health = _source_health_view(session, active)
+                discovery_coverage = _discovery_coverage(session, active, health, now)
         except Exception:
             # Never leak internal exception text/paths in a public health
             # response; a static per-component label is sufficient signal.
@@ -446,7 +457,7 @@ def create_app(
                 status_code=503,
                 content={"status": "degraded", "database": "error", "scheduler": scheduler.running},
             )
-        priority_sources = [source for source in sources.sources if source.priority and source.enabled]
+        priority_sources = [source for source in active if source.priority]
         by_name = {item["source_name"]: item for item in health}
         priority_state = []
         for source in priority_sources:

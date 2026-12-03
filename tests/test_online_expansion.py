@@ -91,7 +91,7 @@ def _parse(node, url=REACTOR, **kwargs):
      "Technical event matching location and time policy"),
     ({"eventAttendanceMode": None, "location": [
         {"@type": "VirtualLocation"}, {"@type": "Place", "address": {"addressLocality": "Toronto"}},
-    ]}, "rejected", "Not Bengaluru or trusted global online"),
+    ]}, "rejected", "Local venue or attendance dates are not verified"),
 ])
 async def test_online_admission_before_ai(overrides, expected, reason, config, organizers):
     assessment = await assess_candidate(_parse(_online(**overrides)), config, organizers, NoAI(), NOW)

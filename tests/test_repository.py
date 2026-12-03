@@ -620,6 +620,7 @@ def test_list_events_event_types_opened_after_and_bengaluru_filters_are_backward
         starts_at=now + timedelta(days=10),
         first_observed_open_at=now - timedelta(days=1),
         status="eligible",
+        price_text="Free admission",
     )
     remote_meetup = Event(
         canonical_url="https://events.example.test/remote-meetup",
@@ -631,6 +632,7 @@ def test_list_events_event_types_opened_after_and_bengaluru_filters_are_backward
         starts_at=now + timedelta(days=10),
         first_observed_open_at=now - timedelta(days=30),
         status="eligible",
+        price_text="Free admission",
     )
     case_insensitive_bengaluru = Event(
         canonical_url="https://events.example.test/bangalore-workshop",
@@ -642,14 +644,14 @@ def test_list_events_event_types_opened_after_and_bengaluru_filters_are_backward
         starts_at=now + timedelta(days=10),
         registration_opened_at=now - timedelta(hours=1),
         status="eligible",
+        price_text="Free admission",
     )
     session.add_all([bengaluru_hackathon, remote_meetup, case_insensitive_bengaluru])
     session.commit()
 
-    # Existing no-arg behavior is unchanged: all three eligible events return.
+    # Stale eligible status cannot admit a venue outside the configured region.
     assert {event.id for event in list_events(session)} == {
         bengaluru_hackathon.id,
-        remote_meetup.id,
         case_insensitive_bengaluru.id,
     }
 
@@ -701,8 +703,8 @@ async def test_same_url_keeps_independent_observations_without_weak_overwrite(
         event, _, _ = upsert_candidate(session, observation, assessment, config, now=now, organizers=organizers)
     assert event.description == trusted.description
     assert event.source_urls == [trusted.source_url]
-    assert [event.id] == [item.id for item in list_events(session, source=trusted.source_name)]
-    assert [event.id] == [item.id for item in list_events(session, source=weak.source_name)]
+    assert [event.id] == [item.id for item in list_events(session, source=trusted.source_name, now=now)]
+    assert [event.id] == [item.id for item in list_events(session, source=weak.source_name, now=now)]
     weak.evidence.raw_id = "new-cross-post"
     later = now + timedelta(hours=1)
     weak.evidence.observed_at = later

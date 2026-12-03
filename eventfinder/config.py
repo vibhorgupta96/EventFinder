@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -17,6 +18,7 @@ from eventfinder.urls import UnsafeURL, validate_url_syntax
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _SOURCE_NAME_PATTERN = r"^[a-z][a-z0-9_]{1,63}$"
 _DOMAIN_PATTERN = r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+Region = Literal["bengaluru", "delhi_ncr"]
 
 
 def _validated_url(value: str) -> str:
@@ -57,7 +59,31 @@ class SchedulerConfig(BaseModel):
         return value
 
 
-class PolicyConfig(BaseModel):
+class TravelWindow(BaseModel, extra="forbid"):
+    start_date: date
+    end_date: date
+    region: Region
+
+    @model_validator(mode="after")
+    def validate_dates(self) -> TravelWindow:
+        if self.start_date > self.end_date:
+            raise ValueError("travel start_date must not follow end_date")
+        return self
+
+
+class TravelConfig(BaseModel, extra="forbid"):
+    home_region: Region = "bengaluru"
+    travel_windows: list[TravelWindow] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_windows(self) -> TravelConfig:
+        windows = sorted(self.travel_windows, key=lambda window: window.start_date)
+        if any(a.end_date >= b.start_date for a, b in zip(windows, windows[1:], strict=False)):
+            raise ValueError("travel windows must not overlap (both dates are inclusive)")
+        return self
+
+
+class PolicyConfig(TravelConfig, extra="ignore"):
     near_future_days: int = Field(default=60, ge=1)
     newly_opened_extended_days: int = Field(default=180, ge=60)
     registration_opened_days: int = Field(default=7, ge=1)
@@ -96,6 +122,7 @@ class SourceDefinition(BaseModel):
     # to the canonical public Luma host for Meetup results.
     registration_detail_domains: list[str] = Field(default_factory=list, max_length=1)
     enabled: bool = True
+    discovery_region: Region | None = None
     priority: bool = False
     cadence_hours: int = Field(default=3, ge=1, le=24)
     rate_limit_seconds: float = Field(default=3, ge=0)
@@ -319,7 +346,20 @@ def get_settings() -> Settings:
 
 @lru_cache
 def get_file_config() -> FileConfig:
-    return FileConfig.model_validate(_read_yaml(get_settings().config_dir / "config.yaml"))
+    config_dir = get_settings().config_dir
+    return load_file_config(config_dir)
+
+
+def load_file_config(config_dir: Path, *, itinerary: Path | None = None) -> FileConfig:
+    shared = FileConfig.model_validate(_read_yaml(config_dir / "config.yaml"))
+    local_path = itinerary or config_dir / "travel.local.yaml"
+    if itinerary is None and not local_path.exists():
+        return shared
+    local = TravelConfig.model_validate(_read_yaml(local_path))
+    return FileConfig.model_validate({
+        **shared.model_dump(),
+        "policy": {**shared.policy.model_dump(), **local.model_dump(exclude_unset=True)},
+    })
 
 
 @lru_cache

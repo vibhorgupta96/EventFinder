@@ -18,6 +18,12 @@ from eventfinder.domain import (
     event_facts_match,
     observation_facts,
 )
+from eventfinder.location import (
+    LEGACY_LOCATION_REJECTION,
+    UNVERIFIED_LOCATION,
+    ambiguous_physical_location,
+    local_region_decision,
+)
 
 EXCLUDED_TERMS = (
     "product management",
@@ -45,7 +51,6 @@ POSSIBLE_AUDIENCE_RESTRICTION = (
     r".{0,45}\b(?:students?|employees?|members?)\b"
 )
 APPROVAL_TERMS = ("approval required", "application review", "subject to approval", "apply to attend")
-BENGALURU_PATTERN = re.compile(r"\b(?:bengaluru|bangalore|blr)\b", re.IGNORECASE)
 
 
 # Online supply is broad. Require an engineering subject and actual work or
@@ -158,10 +163,6 @@ def match_organizer(candidate: EventCandidate, registry: OrganizersRegistry) -> 
         if owned_domain_match and candidate.format != EventFormat.ONLINE:
             return OrganizerMatch(organizer.name, organizer.trust, organizer.online_allowed, True)
     return alias_match or profile_match or OrganizerMatch(None, "low", False, False)
-
-
-def is_bengaluru(candidate: EventCandidate) -> bool:
-    return bool(BENGALURU_PATTERN.search(" ".join(filter(None, [candidate.city, candidate.venue]))))
 
 
 def _topic_match(candidate: EventCandidate, config: FileConfig) -> bool:
@@ -341,10 +342,8 @@ def _ineligible(candidate: EventCandidate) -> bool:
     return _audience_violation(candidate) is not None
 
 
-def location_allowed(candidate: EventCandidate, organizer: OrganizerMatch) -> bool:
-    if candidate.format == EventFormat.ONLINE:
-        return organizer.online_allowed and organizer.explicit_identity
-    return is_bengaluru(candidate)
+def trusted_online(organizer: OrganizerMatch) -> bool:
+    return organizer.online_allowed and organizer.explicit_identity
 
 
 def _recently_opened(candidate: EventCandidate, now: datetime, days: int) -> bool:
@@ -377,19 +376,20 @@ def _within_window(candidate: EventCandidate, config: FileConfig, now: datetime)
     )
 
 
-def _score(candidate: EventCandidate, organizer: OrganizerMatch, now: datetime, topic_match: bool, opened_days: int) -> int:
+def _score(candidate: EventCandidate, trust: str, now: datetime, topic_match: bool, opened_days: int) -> int:
     score = 0
     if topic_match:
         score += 3
     if candidate.event_type != EventType.UNKNOWN:
         score += 2
-    if organizer.trust == "high":
+    if trust == "high":
         score += 2
-    elif organizer.trust == "medium":
+    elif trust == "medium":
         score += 1
     if candidate.format == EventFormat.ONLINE:
         score += 1
-    elif is_bengaluru(candidate):
+    else:
+        # Physical candidates reach ranking only after passing the itinerary.
         score += 2
     if candidate.registration_state == RegistrationState.OPEN:
         score += 2
@@ -404,6 +404,16 @@ def _score(candidate: EventCandidate, organizer: OrganizerMatch, now: datetime, 
     return score
 
 
+def local_recovery_score(candidate: EventCandidate, config: FileConfig, now: datetime,
+                         trust: str, *, classified: bool) -> int | None:
+    """Rank a location-held row after its saved facts pass notification policy."""
+    if (candidate.event_type == EventType.UNKNOWN
+            or not (classified or _topic_match(candidate, config))):
+        return None
+    score = _score(candidate, trust, now, True, config.policy.registration_opened_days)
+    return score if score >= config.ranking.minimum_score else None
+
+
 async def assess_candidate(
     candidate: EventCandidate,
     config: FileConfig,
@@ -416,8 +426,8 @@ async def assess_candidate(
     now = now or datetime.now(UTC)
     organizer = match_organizer(candidate, organizers)
     violation = notification_policy_violation(candidate, config, now, check_time=False)
-    if (not violation or violation[0] != "rejected") and candidate.format == EventFormat.ONLINE and not location_allowed(candidate, organizer):
-        return Assessment("rejected", "Not Bengaluru or trusted global online", 0, False, organizer.trust)
+    if (not violation or violation[0] != "rejected") and candidate.format == EventFormat.ONLINE and not trusted_online(organizer):
+        return Assessment("rejected", LEGACY_LOCATION_REJECTION, 0, False, organizer.trust)
     if violation:
         return Assessment(*violation, 0, _approval_required(candidate), organizer.trust)
     if candidate.registration_state in {
@@ -431,8 +441,14 @@ async def assess_candidate(
         return Assessment("needs_review", "Registration deadline has passed", 0, False, organizer.trust)
     if not _within_window(candidate, config, now):
         return Assessment("needs_review", "Missing or out-of-window start time", 0, False, organizer.trust)
-    if not location_allowed(candidate, organizer):
-        return Assessment("rejected", "Not Bengaluru or trusted global online", 0, False, organizer.trust)
+    if candidate.format != EventFormat.ONLINE:
+        _, reason = local_region_decision(
+            config.policy, candidate.city, candidate.venue, candidate.starts_at, candidate.ends_at, country=candidate.country
+        )
+        if any(ambiguous_physical_location(fact) for fact in observation_facts(candidate.evidence.facts)):
+            reason = UNVERIFIED_LOCATION
+        if reason:
+            return Assessment("rejected", reason, 0, _approval_required(candidate), organizer.trust)
 
     topic_match = candidate.format == EventFormat.ONLINE or _topic_match(candidate, config)
     ambiguous = not topic_match or candidate.event_type == EventType.UNKNOWN
@@ -478,7 +494,7 @@ async def assess_candidate(
             if value
         }
 
-    score = _score(candidate, organizer, now, topic_match, config.policy.registration_opened_days)
+    score = _score(candidate, organizer.trust, now, topic_match, config.policy.registration_opened_days)
     if score < config.ranking.minimum_score:
         return Assessment("needs_review", "Below deterministic ranking threshold", score, _approval_required(candidate), organizer.trust, ai_provenance=ai_provenance)
     return Assessment("eligible", "Technical event matching location and time policy", score, _approval_required(candidate), organizer.trust, ai_provenance=ai_provenance)

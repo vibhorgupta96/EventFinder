@@ -6,6 +6,7 @@ __pycache__/
 .coverage
 htmlcov/
 .env
+/config/travel.local.yaml
 data/
 *.sqlite3
 *.log

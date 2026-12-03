@@ -251,11 +251,11 @@ async def test_crossing_start_end_values_are_not_mistaken_for_reversion(session)
     old_end = old_start + timedelta(hours=1)
     _, rows = _seed_schedule_changes(
         session,
-        old_end,
         old_start,
+        old_end,
         [
-            (old_start.isoformat(), old_end.isoformat()),
             (old_end.isoformat(), old_start.isoformat()),
+            (old_start.isoformat(), old_end.isoformat()),
         ],
     )
     sender = Sender()

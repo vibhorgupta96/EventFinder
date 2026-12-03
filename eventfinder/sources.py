@@ -39,6 +39,7 @@ from eventfinder.domain import (
     normalize_price,
     observation_facts,
 )
+from eventfinder.location import city_from_venue
 from eventfinder.robots import RobotsRules
 from eventfinder.urls import (
     UnsafeURL,
@@ -1468,12 +1469,15 @@ def _json_nodes(value: Any) -> list[dict[str, Any]]:
 
 def _location(value: Any) -> tuple[str | None, str | None, str | None]:
     if isinstance(value, str):
-        city = "Bengaluru" if re.search(r"\bbangal(?:ore|uru)\b", value, re.I) else None
-        return value, city, None
+        return value, city_from_venue(value), None
     if not isinstance(value, dict):
         return None, None, None
     address = value.get("address") if isinstance(value.get("address"), dict) else value
-    return (_text(value.get("name")) or _text(address.get("streetAddress")), _text(address.get("addressLocality") or address.get("city")), _text(address.get("addressCountry") or address.get("country")))
+    street = _text(address.get("streetAddress"))
+    name = _text(value.get("name"))
+    city = _text(address.get("addressLocality") or address.get("city"))
+    return (name or street, city or city_from_venue(street),
+            _text(address.get("addressCountry") or address.get("country")))
 
 
 def _event_type(title: str, description: str) -> EventType:
@@ -1632,11 +1636,18 @@ def _candidate_from_mapping(
     )
     if not mode and virtual_location and physical_location:
         mode = "hybrid"
+    ambiguous_physical_location = False
     if isinstance(location, list):
-        place = next((place for place in location if isinstance(place, dict)
-                      and "Place" in _as_list(place.get("@type"))), None)
-        if place:
-            venue, city, country = _location(place)
+        physical = {
+            _location(place) for place in location
+            if isinstance(place, str) or (isinstance(place, dict)
+                                         and "VirtualLocation" not in _as_list(place.get("@type")))
+        }
+        if len(physical) == 1:
+            venue, city, country = next(iter(physical))
+        elif len(physical) > 1:
+            ambiguous_physical_location = True
+            venue = city = country = None
     event_format = _format(mode, venue, node.get("isOnline") or node.get("is_online") or virtual_location)
     online = event_format == EventFormat.ONLINE
     tz = (_event_timezone(node.get("timeZone") or node.get("timezone")) or tz) if online else tz or "Asia/Kolkata"
@@ -1671,6 +1682,8 @@ def _candidate_from_mapping(
         )
     )
     evidence = SourceEvidence(source_name=source_name, source_url=page_url, observed_at=observed_at, raw_id=_text(node.get("@id") or node.get("id")), facts={"parser": parser_name, "event": node, "source_timezone": tz})
+    if isinstance(location, list) and not online:
+        evidence.facts["ambiguous_physical_location"] = ambiguous_physical_location
     if online and start:
         evidence.facts["online_start"] = start.isoformat()
     if admission_statement:
@@ -1844,7 +1857,7 @@ def _semantic_candidate(
     if not starts_at and not online:
         return None
     ends_at = _label_time(_label_value(scope, ("ends", "ends at", "runs until")), tz, dayfirst, require_clock=online)
-    city = "Bengaluru" if venue and re.search(r"\b(?:bengaluru|bangalore|blr)\b", venue, re.I) else None
+    city = city_from_venue(venue)
     organizer = _label_value(scope, ("presented by", "hosted by", "host", "organizer"))
     registration_state_text = _label_value(
         scope, ("registration", "registration status", "applications", "application status", "status"),
@@ -2131,7 +2144,7 @@ def _ocg_event_candidates(
         venue = next((text for pill in card.select("div.absolute.bottom-2.left-2")
                       if pill.find_parent(attrs={"role": "dialog"}) is None and (text := _ocg_text(pill))), None)
         break
-    city = "Bengaluru" if venue and re.search(r"\b(?:bengaluru|bangalore|blr)\b", venue, re.I) else None
+    city = city_from_venue(venue)
     badge = _ocg_text(header.select_one("span.custom-badge")) if header is not None else None
     mode = badge if badge and badge.casefold() in {"in-person", "virtual", "hybrid"} else None
     event_format = _format(mode, venue)

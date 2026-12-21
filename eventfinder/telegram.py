@@ -819,10 +819,12 @@ class DigestService:
     async def resume_or_catch_up(self, now: datetime | None = None, digest_hour_ist: int = 9) -> dict[str, object]:
         now = _as_utc(now or utcnow())
         async with self._delivery_lock:
+            if now.astimezone(IST).hour >= digest_hour_ist:
+                return await self._send_daily_digest_locked(now)
             with self.session_factory() as session:
                 self._retain_committed_entities(session)
                 unfinished = self._oldest_unfinished(session)
-            if unfinished or now.astimezone(IST).hour >= digest_hour_ist:
+            if unfinished:
                 return await self._send_daily_digest_locked(now)
             return {"status": "not_due", "events": 0, "chunks": 0}
 

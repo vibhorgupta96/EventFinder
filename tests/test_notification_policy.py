@@ -923,3 +923,19 @@ async def test_invalid_failed_carry_cannot_starve_new_valid_events_across_days(s
     assert run.status == "suppressed"
     assert (await service.send_daily_digest(now=NOW + timedelta(days=1)))["status"] == "silent"
     assert len(sender.bodies) == 1
+
+
+def test_policy_reuses_fetched_sources_for_legacy_admission(session, config, monkeypatch):
+    from eventfinder.repository import event_policy_violation
+
+    event, _ = _saved(session, "Python Meetup", "Free")
+    original = session.exec
+    calls = []
+
+    def counted(statement, *args, **kwargs):
+        calls.append(str(statement))
+        return original(statement, *args, **kwargs)
+
+    monkeypatch.setattr(session, "exec", counted)
+    event_policy_violation(session, event, config, NOW)
+    assert len(calls) == 1

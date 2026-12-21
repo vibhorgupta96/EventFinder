@@ -126,13 +126,15 @@ def stored_candidate(event: Event) -> EventCandidate:
                                 observed_at=event.last_seen_at))
 
 
-def _legacy_unverified_free(session: Session, event: Event) -> bool:
+def _legacy_unverified_free(session: Session, event: Event, observations: list[EventSource] | None = None) -> bool:
     """Old semantic parsers converted any page-wide 'free' into a fee fact."""
 
     if admission_price_status(event.price_text) != "free":
         return False
     facts = []
-    for source in session.exec(select(EventSource).where(EventSource.event_id == event.id)):
+    if observations is None:
+        observations = list(session.exec(select(EventSource).where(EventSource.event_id == event.id)))
+    for source in observations:
         facts.extend(observation_facts(source.evidence))
     legacy = any(fact.get("legacy_unverified_admission") is True
                  or (str(fact.get("parser", "")).endswith(":semantic_labels")
@@ -197,7 +199,7 @@ def event_policy_violation(session: Session, event: Event, config: FileConfig | 
         )
         if not verified_profile:
             return "rejected", LEGACY_LOCATION_REJECTION
-    if _legacy_unverified_free(session, event):
+    if _legacy_unverified_free(session, event, observations):
         return "needs_review", "Legacy free admission lacks event-specific evidence"
     return None
 

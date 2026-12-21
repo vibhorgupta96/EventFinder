@@ -1066,3 +1066,19 @@ async def test_failed_carry_rebuilds_nonuncertain_overlap_once(session, candidat
     assert sender.bodies.count("ONLY Z") == 1
     assert "MIXED X AND Y" not in sender.bodies
     assert sum("overlap workshop 1" in body for body in sender.bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_catchup_after_due_checks_unfinished_once(session, monkeypatch):
+    service = DigestService(lambda: session, Sender())
+    original = service._oldest_unfinished
+    calls = []
+
+    def counted(db):
+        calls.append(1)
+        return original(db)
+
+    monkeypatch.setattr(service, "_oldest_unfinished", counted)
+    now = datetime(2026, 9, 23, 4, tzinfo=UTC)
+    await service.resume_or_catch_up(now=now)
+    assert len(calls) == 1
